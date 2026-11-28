@@ -1,0 +1,48 @@
+[package]
+name = "tonic-studio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92" # ort
+description = "Local Supertonic 3 text-to-speech server: Home Assistant / OpenAI-compatible speech API and an audiobook studio"
+license = "MIT"
+repository = "https://github.com/gatisr/tonic-studio"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = { version = "0.8.9", features = ["multipart", "macros"] }
+base64 = "0.23.1"
+epub = "2.1.6"
+futures = "0.3.34"
+id3 = "1.17.4"
+mime_guess = "2.0.5"
+mp3lame-encoder = "0.3.0"
+ndarray = "0.17.2"
+ort = "=2.0.0-rc.15"
+rand = "0.10.4"
+rand_distr = "0.6.0"
+regex = "1.13.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+rust-embed = "8.14.0"
+scraper = "0.29.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+tokio-util = { version = "0.7.20", features = ["io", "io-util"] }
+tower = "0.5.3"
+tower-http = { version = "0.7.1", features = ["cors", "trace", "fs"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+unicode-normalization = "0.1.26"
+utoipa = { version = "6.0.0", features = ["axum_extras", "preserve_order", "preserve_path_order"] }
+utoipa-axum = "0.3.0"
+uuid = { version = "1.29.3", features = ["v4"] }
+xml = "1.4.0" # .docx (already built for the epub crate)
+zip = { version = "9.9.0", default-features = false }
+
+# Optimize dependencies (LAME, ndarray, ...) even in debug builds so debugging stays fast;
+# our own crate stays unoptimized for good breakpoints.
+[profile.dev.package."*"]
+opt-level = 3

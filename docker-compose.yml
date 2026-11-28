@@ -1,0 +1,20 @@
+services:
+  tonic-studio:
+    image: ghcr.io/gatisr/tonic-studio:latest
+    container_name: tonic-studio
+    restart: unless-stopped
+    ports:
+      - "7788:7788"
+    volumes:
+      - ./models:/models   # ~400 MB, downloaded on first start
+      - ./data:/data       # job queue, custom voices
+      - ./output:/output   # finished MP3s
+    environment:
+      PUID: 1000           # the app runs as this user/group and owns the folders above
+      PGID: 1000           # (`id -u` / `id -g` on the host); never as root
+      DEFAULT_LANG: en     # Studio defaults; more settings in the README
+      DEFAULT_VOICE: M3
+      # ALLOWED_HOSTS: tts.example.com  # only if you open it by a public name (see Security)
+    # Optional resource limits
+    # mem_limit: 3g
+    # cpus: "4"

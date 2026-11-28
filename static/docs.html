@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tonic Studio API</title>
+</head>
+<body>
+  <div id="app"></div>
+  <!-- Scalar API Reference 1.78.1, vendored for offline / Home Assistant use (no CDN at runtime):
+       https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.78.1/dist/browser/standalone.js
+       sha256 db9d00b7ee9259ef90554cbf8b6b0f671c9e0fe8540a33d845630fee68cbb966 -->
+  <script src="vendor/scalar-api-reference.js"></script>
+  <script>
+    // All URLs relative: the app may run behind a Home Assistant ingress / proxy sub-path.
+    // Scalar resolves a relative server URL against the origin only, so pass this directory explicitly.
+    const base = new URL('.', location.href).href.replace(/\/$/, '');
+    Scalar.createApiReference('#app', {
+      url: 'openapi.json',
+      servers: [{ url: base, description: 'This server' }],
+      withDefaultFonts: false, // fonts.scalar.com is unreachable offline
+      telemetry: false,
+      agent: { disabled: true },
+      mcp: { disabled: true },
+      showDeveloperTools: 'never',
+    });
+  </script>
+</body>
+</html>

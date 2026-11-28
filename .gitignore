@@ -1,0 +1,6 @@
+/target
+/models
+/data
+/output
+/.claude/worktrees
+/target*

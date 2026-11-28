@@ -1,0 +1,61 @@
+{
+  // Requires the CodeLLDB extension (vadimcn.vscode-lldb). Models are expected in ./models
+  // (auto-downloaded on first run if missing). "Debug server" opens http://localhost:7789/
+  // in the browser once it is listening; logs appear in the Debug Console.
+  // Port 7789 so it does not clash with a running container on the default 7788.
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug server",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": { "args": ["build", "--bin=tonic-studio"] },
+      "cwd": "${workspaceFolder}",
+      "terminal": "console",
+      "env": {
+        "PORT": "7789",
+        "MODELS_DIR": "${workspaceFolder}/models",
+        "DATA_DIR": "${workspaceFolder}/data",
+        "OUTPUT_DIR": "${workspaceFolder}/output",
+        "DEFAULT_THROTTLE_MS": "0",
+        "RUST_LOG": "info,tonic_studio=debug,tower_http=debug,ort=error",
+        "RUST_BACKTRACE": "1"
+      },
+      "serverReadyAction": {
+        "pattern": "listening on http://\\S+:(\\d+)",
+        "uriFormat": "http://localhost:%s/",
+        "action": "openExternally"
+      }
+    },
+    {
+      "name": "Debug unit tests",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": { "args": ["test", "--no-run", "--lib"], "filter": { "kind": "lib" } },
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "terminal": "console",
+      "env": { "RUST_BACKTRACE": "1" }
+    },
+    {
+      "name": "Debug API integration tests",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": { "args": ["test", "--no-run", "--test=api"], "filter": { "kind": "test" } },
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "terminal": "console",
+      "env": { "RUST_BACKTRACE": "1" }
+    },
+    {
+      "name": "Debug real-model tests (ignored)",
+      "type": "lldb",
+      "request": "launch",
+      "cargo": { "args": ["test", "--no-run", "--lib"], "filter": { "kind": "lib" } },
+      "args": ["--ignored", "--nocapture"],
+      "cwd": "${workspaceFolder}",
+      "terminal": "console",
+      "env": { "MODELS_DIR": "${workspaceFolder}/models", "RUST_BACKTRACE": "1" }
+    }
+  ]
+}

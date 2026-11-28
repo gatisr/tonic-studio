@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tonic Studio</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script>
+  // Apply stored theme before first paint to avoid a flash.
+  try { const t = localStorage.getItem('theme'); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+</script>
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <h1 class="brand"><a href="#">Tonic <span>Studio</span></a></h1>
+  <nav class="nav" aria-label="Main">
+    <a href="#" class="nav-link" data-nav="home">Documents</a>
+    <a href="#voices" class="nav-link" data-nav="voices">Voices</a>
+    <a href="#normalizers" class="nav-link" data-nav="normalizers">Text rules</a>
+    <a href="#files" class="nav-link" data-nav="files">Files</a>
+    <a href="#activity" class="nav-link" data-nav="activity">Activity</a>
+    <a href="#about" class="nav-link" data-nav="about">About</a>
+  </nav>
+  <div class="topbar-tools">
+    <span id="engine" class="pill" role="status" aria-live="polite">Connecting…</span>
+    <button type="button" id="theme-btn" class="btn ghost icon" aria-label="Toggle dark mode" title="Toggle dark mode">◐</button>
+  </div>
+</header>
+<div id="engine-banner" class="banner" role="status" hidden></div>
+
+<main class="container" data-view="home">
+  <section class="card" aria-labelledby="new-h">
+    <h2 id="new-h">New document</h2>
+    <form id="job-form" novalidate>
+      <div class="tabs" role="tablist" aria-label="Input source">
+        <button type="button" role="tab" id="tab-paste" aria-controls="panel-paste" aria-selected="true">Paste text</button>
+        <button type="button" role="tab" id="tab-file" aria-controls="panel-file" aria-selected="false" tabindex="-1">Upload file</button>
+      </div>
+
+      <div id="panel-paste" role="tabpanel" aria-labelledby="tab-paste">
+        <label for="text">Text</label>
+        <textarea id="text" name="text" rows="8" placeholder="Paste long text or Markdown here. # Headings become chapters."></textarea>
+      </div>
+
+      <div id="panel-file" role="tabpanel" aria-labelledby="tab-file" hidden>
+        <label class="drop" id="drop">
+          <input type="file" id="file" accept=".epub,.docx,.txt,.md,.markdown" class="sr-only">
+          <strong>Drop an .epub, .docx, .txt or .md file</strong>
+          <span>or click to choose</span>
+        </label>
+        <p id="file-info" class="muted" aria-live="polite"></p>
+      </div>
+
+      <div class="grid">
+        <div class="field"><label for="title">Title</label><input id="title" name="title" autocomplete="off" placeholder="Defaults to first line"></div>
+        <div class="field"><label for="author">Author</label><input id="author" name="author" autocomplete="off"></div>
+        <div class="field">
+          <label for="voice">Voice</label>
+          <div class="row">
+            <select id="voice" name="voice"></select>
+            <button type="button" id="preview-btn" class="btn">Preview</button>
+          </div>
+        </div>
+        <div class="field"><label for="lang">Language</label><select id="lang" name="lang"></select></div>
+      </div>
+
+      <details class="advanced" id="advanced">
+        <summary>Quality &amp; speed <span id="adv-summary" class="muted"></span></summary>
+        <div class="grid">
+        <div class="field">
+          <label for="steps">Quality steps <span class="muted">(1–50)</span></label>
+          <input id="steps" name="steps" type="number" min="1" max="50" value="8" required aria-describedby="steps-hint">
+          <p class="hint" id="steps-hint"></p>
+        </div>
+        <div class="field">
+          <label for="speed">Speaking speed <output id="speed-out" for="speed">1.00×</output></label>
+          <input id="speed" name="speed" type="range" min="0.7" max="2" step="0.05" value="1" aria-describedby="speed-hint">
+          <p class="hint" id="speed-hint"></p>
+        </div>
+        <div class="field">
+          <label for="bitrate">MP3 quality</label>
+          <select id="bitrate" name="bitrate" aria-describedby="bitrate-hint">
+            <option value="64">64 kbps</option>
+            <option value="96" selected>96 kbps</option>
+            <option value="128">128 kbps</option>
+          </select>
+          <p class="hint" id="bitrate-hint"></p>
+        </div>
+        <div class="field">
+          <label for="throttle">CPU load</label>
+          <div class="row">
+            <select id="throttle" class="throttle-select" aria-describedby="throttle-hint"></select>
+            <input id="throttle-custom" type="number" min="0" max="60000" required aria-label="Custom pause between chunks in ms" placeholder="ms" hidden>
+          </div>
+          <p class="hint" id="throttle-hint"></p>
+        </div>
+        </div>
+      </details>
+
+      <p id="form-status" class="status" role="status"></p>
+      <button type="submit" class="btn primary" id="submit-btn">Create audio</button>
+    </form>
+  </section>
+
+  <section aria-labelledby="jobs-h">
+    <div class="section-head">
+      <h2 id="jobs-h">Documents</h2>
+      <span id="live" class="muted small" aria-live="polite"></span>
+      <p id="job-announce" class="sr-only" role="status"></p>
+    </div>
+    <div class="prio card" id="prio-home">
+      <span id="prio-label-home" class="prio-label">While a document converts</span>
+      <div class="seg" role="group" aria-labelledby="prio-label-home" aria-describedby="prio-hint-home">
+        <button type="button" class="btn tiny" data-prio="true" aria-pressed="true">API requests first</button>
+        <button type="button" class="btn tiny" data-prio="false" aria-pressed="false">Document first</button>
+      </div>
+      <p id="prio-hint-home" class="muted small" aria-live="polite"></p>
+    </div>
+    <div id="jobs" class="jobs"><p class="muted empty">Loading documents…</p></div>
+  </section>
+</main>
+
+<main class="container view" data-view="normalizers" aria-labelledby="norm-h" hidden>
+  <div class="view-head">
+    <div class="section-head">
+      <h2 id="norm-h" tabindex="-1">Text rules</h2>
+      <span id="norm-source" class="pill"></span>
+    </div>
+    <p class="muted small">Rules that rewrite text before it is spoken. For each language they run in this order: replacements → regex → numbers → letters, then the <strong>*</strong> rules shared by all languages. Within a list, rules run top to bottom, so order matters.</p>
+  </div>
+  <div class="norm-layout">
+    <div class="norm-side">
+      <div class="card norm-actions">
+        <div class="row">
+          <div class="field"><label for="norm-lang">Language</label><select id="norm-lang"></select></div>
+          <div class="field"><label for="norm-add">Add rules for</label><div class="row"><select id="norm-add"></select><button type="button" class="btn" id="norm-add-go">Add</button></div></div>
+        </div>
+        <div class="controls">
+          <button type="button" class="btn primary" id="norm-save" title="Ctrl+S">Save</button>
+          <button type="button" class="btn" id="norm-discard">Discard changes</button>
+          <button type="button" class="btn" id="norm-export" title="Download the rules shown here (with unsaved changes) as JSON">Export</button>
+          <button type="button" class="btn" id="norm-import" title="Load rules from a JSON file; review, then Save">Import…</button>
+          <input type="file" id="norm-file" accept=".json,application/json" hidden>
+          <button type="button" class="btn danger" id="norm-reset" hidden>Reset to built-in…</button>
+          <span id="norm-dirty" class="badge partial" hidden>Unsaved changes</span>
+          <span id="norm-bad" class="small error" role="status" hidden></span>
+        </div>
+        <div id="norm-confirm"></div>
+        <p id="norm-status" class="status" role="status"></p>
+      </div>
+      <section class="card norm-try" aria-labelledby="norm-try-h">
+        <div class="section-head"><h3 id="norm-try-h">Try it</h3><span class="muted small">uses unsaved changes</span></div>
+        <div class="field"><label for="norm-try-lang">Language</label><select id="norm-try-lang"></select></div>
+        <div class="field"><label for="norm-try-text">Text</label><textarea id="norm-try-text" rows="5" spellcheck="false"></textarea></div>
+        <div class="field"><label for="norm-try-out">Spoken as</label><output id="norm-try-out" for="norm-try-text norm-try-lang" class="norm-out"></output></div>
+        <pre id="norm-try-err" class="norm-err" hidden></pre>
+      </section>
+    </div>
+    <div class="norm-main">
+      <div class="norm-filter">
+        <label class="sr-only" for="norm-q">Filter rules</label>
+        <input id="norm-q" type="search" placeholder="Filter rules…" autocomplete="off" spellcheck="false">
+        <p class="hint">Enter adds a rule below · Alt+↑/↓ moves it · <span class="ws-key">␣</span> marks a space at the start or end, which is part of the rule.</p>
+      </div>
+      <p id="norm-scope" class="muted small"></p>
+      <div id="norm-lists"><p class="muted">Loading…</p></div>
+      <div id="norm-json"></div>
+    </div>
+  </div>
+</main>
+
+<main class="container view" data-view="files" aria-labelledby="files-h" hidden>
+  <div class="view-head">
+    <div class="section-head">
+      <h2 id="files-h" tabindex="-1">Files</h2>
+      <button type="button" class="btn tiny" id="files-refresh">Refresh</button>
+    </div>
+  </div>
+  <p id="files-status" class="status" role="status"></p>
+  <div class="table-wrap card flush">
+    <table class="log">
+      <thead><tr><th>Name</th><th>Size</th><th>Date</th><th>Document</th><th><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody id="files-body"></tbody>
+    </table>
+  </div>
+</main>
+
+<main class="container view" data-view="voices" aria-labelledby="voices-h" hidden>
+  <div class="view-head">
+    <h2 id="voices-h" tabindex="-1">Voices</h2>
+  </div>
+  <p id="voices-status" class="status" role="status"></p>
+  <section class="card" aria-label="Installed voices"><div id="voice-list"></div></section>
+  <section class="card" aria-labelledby="import-h">
+    <form id="import-form">
+      <h3 id="import-h">Import custom voice style</h3>
+      <p class="hint">A Supertonic voice style <code>.json</code>, the same format as the built-in voices in the models folder (<code>voice_styles/</code>). Preview it from the Documents form once imported.</p>
+      <div class="field"><label for="imp-file">Style file (.json)</label><input id="imp-file" type="file" accept=".json,application/json" required></div>
+      <div class="field"><label for="imp-name">Name (optional)</label><input id="imp-name" autocomplete="off" placeholder="from file name" aria-describedby="imp-name-hint"><p class="hint" id="imp-name-hint">Letters A–Z, digits, _ and -, up to 64 characters. Empty: taken from the file name.</p></div>
+      <label class="check"><input type="checkbox" id="imp-overwrite"> Replace a custom voice with the same name</label>
+      <p id="imp-status" class="status" role="status"></p>
+      <button type="submit" class="btn primary">Import</button>
+    </form>
+  </section>
+</main>
+
+<main class="container view" data-view="activity" aria-labelledby="activity-h" hidden>
+  <div class="view-head">
+    <div class="section-head">
+      <h2 id="activity-h" tabindex="-1">Activity</h2>
+      <button type="button" class="btn tiny live" id="activity-live" aria-pressed="true" title="Update automatically every 5 seconds">Live</button>
+    </div>
+  </div>
+  <div class="prio card">
+    <span id="prio-label-act" class="prio-label">While a document converts</span>
+    <div class="seg" role="group" aria-labelledby="prio-label-act" aria-describedby="prio-hint-act">
+      <button type="button" class="btn tiny" data-prio="true" aria-pressed="true">API requests first</button>
+      <button type="button" class="btn tiny" data-prio="false" aria-pressed="false">Document first</button>
+    </div>
+    <p id="prio-hint-act" class="muted small" aria-live="polite"></p>
+  </div>
+  <div class="act-toolbar">
+    <div class="seg" role="group" aria-label="Show">
+      <button type="button" class="btn tiny" data-act-show="all" aria-pressed="true">All</button>
+      <button type="button" class="btn tiny" data-act-show="errors" aria-pressed="false">Errors <span id="act-err-count" class="count"></span></button>
+    </div>
+    <label class="sr-only" for="act-source">Source</label>
+    <select id="act-source">
+      <option value="">All sources</option>
+      <option>Home Assistant</option>
+      <option>Browser</option>
+      <option value="other">Other clients</option>
+    </select>
+    <label class="sr-only" for="act-q">Search activity</label>
+    <input id="act-q" type="search" placeholder="Search…" autocomplete="off">
+  </div>
+  <p id="activity-status" class="status" role="status"></p>
+  <div id="activity-list" class="act-list card flush" role="region" aria-labelledby="activity-h"></div>
+</main>
+
+
+<main class="container view" data-view="about" aria-labelledby="about-h" hidden>
+  <div class="view-head"><h2 id="about-h" tabindex="-1">About</h2></div>
+
+  <section class="card" aria-labelledby="ha-h">
+    <h3 id="ha-h">Connect Home Assistant</h3>
+    <ol class="ha-steps">
+      <li>Install the <a href="https://github.com/gatisr/ha-tonic-tts" target="_blank" rel="noopener">Tonic TTS integration</a> in Home Assistant.</li>
+      <li>When it asks for the server, enter this address:</li>
+    </ol>
+    <div class="copy-list">
+      <div class="copy-row"><label for="ha-url">Server URL</label><input id="ha-url" readonly><button type="button" class="btn tiny" data-copy="ha-url">Copy</button></div>
+      <div class="copy-row"><label for="ha-host">Host</label><input id="ha-host" readonly><button type="button" class="btn tiny" data-copy="ha-host">Copy</button></div>
+      <div class="copy-row"><label for="ha-port">Port</label><input id="ha-port" readonly><button type="button" class="btn tiny" data-copy="ha-port">Copy</button></div>
+    </div>
+    <p id="copy-status" class="sr-only" role="status"></p>
+    <p id="ha-warn" class="ha-warn" hidden></p>
+    <p class="hint">Test it: <a href="v1/health" target="_blank" rel="noopener">open the health check</a> — it should show <code>"status":"ok"</code>.</p>
+    <p class="hint">Studio inside Home Assistant: add a <em>Webpage</em> dashboard with the URL <code id="ha-panel"></code>.</p>
+  </section>
+
+  <section class="card" aria-labelledby="proj-h">
+    <h3 id="proj-h">Tonic Studio</h3>
+    <p class="about-text">Runs the <a href="https://huggingface.co/supertone-oss-archive/supertonic-3" target="_blank" rel="noopener">Supertonic 3</a> text-to-speech model on this computer, with no cloud or account. It has two parts:</p>
+    <ul class="about-text">
+      <li><strong>Speech API</strong> for Home Assistant and other apps: fast announcements, compatible with <code>supertonic serve</code> and the OpenAI Speech API.</li>
+      <li><strong>Document Studio</strong>: turns long texts and e-books into MP3 audiobooks with chapters.</li>
+    </ul>
+    <dl class="facts" id="about-facts"></dl>
+    <p class="about-links">
+      <a id="about-repo" href="https://github.com/gatisr/tonic-studio" target="_blank" rel="noopener">GitHub <span aria-hidden="true">↗</span></a>
+      <a href="docs.html" target="_blank" rel="noopener">API docs <span aria-hidden="true">↗</span></a>
+    </p>
+  </section>
+</main>
+
+<footer id="version" class="app-footer muted small"></footer>
+
+<footer id="player" class="player" hidden aria-label="Audio player">
+  <div class="player-inner">
+    <div class="player-title" id="player-title"></div>
+    <div class="player-sub muted small" id="player-sub" aria-live="polite" hidden></div>
+    <audio id="audio" controls preload="metadata"></audio>
+    <div class="player-tools">
+      <label class="sr-only" for="chapter-select">Chapter</label>
+      <select id="chapter-select"></select>
+      <label class="sr-only" for="rate-select">Playback speed</label>
+      <select id="rate-select">
+        <option>0.8</option><option>0.9</option><option selected>1</option><option>1.1</option>
+        <option>1.25</option><option>1.5</option><option>1.75</option><option>2</option>
+      </select>
+      <button type="button" id="player-close" class="btn ghost icon" aria-label="Close player">✕</button>
+    </div>
+  </div>
+</footer>
+
+
+
+</body>
+</html>
