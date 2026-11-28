@@ -2,6 +2,8 @@
 
 Local text-to-speech for your home lab, powered by [Supertonic 3](https://huggingface.co/supertone-oss-archive/supertonic-3). One container gives you a fast speech API for Home Assistant announcements (compatible with `supertonic serve` and the OpenAI Speech API) and a web **Studio** that turns long texts and e-books (`.epub`, `.docx`, `.txt`, `.md` or pasted text) into MP3 audiobooks with chapters. Everything runs on your own CPU, with no cloud or account. By default, Home Assistant requests go before document work, so announcements stay fast while a long book is converting.
 
+The speech itself comes from the Supertonic engine. Want to hear it first? Try it at [tts.zedsam.com](https://tts.zedsam.com), where everything runs in your browser, with nothing to install.
+
 ![Tonic Studio: document form, a book converting, phone layout](img/hero.webp)
 
 ## Install (Docker Compose)
@@ -182,6 +184,7 @@ The web UI is plain HTML/CSS/JS in `static/`, embedded into the binary at build 
 ## Links
 
 - Model: [Supertonic 3 on Hugging Face](https://huggingface.co/supertone-oss-archive/supertonic-3)
+- Try the engine in your browser: [tts.zedsam.com/lv](https://tts.zedsam.com/lv/)
 - Home Assistant integration: [gatisr/ha-tonic-tts](https://github.com/gatisr/ha-tonic-tts)
 
 ## License
