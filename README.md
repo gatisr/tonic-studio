@@ -1,4 +1,4 @@
-# tonic-studio
+# Tonic Studio
 
 Local text-to-speech for your home lab, powered by [Supertonic 3](https://huggingface.co/supertone-oss-archive/supertonic-3). One container gives you a fast speech API for Home Assistant announcements (compatible with `supertonic serve` and the OpenAI Speech API) and a web **Studio** that turns long texts and e-books (`.epub`, `.docx`, `.txt`, `.md` or pasted text) into MP3 audiobooks with chapters. Everything runs on your own CPU, with no cloud or account. By default, Home Assistant requests go before document work, so announcements stay fast while a long book is converting.
 
@@ -80,7 +80,7 @@ Other websites cannot use the Studio through your browser: requests from other s
 All are optional. Invalid or out-of-range values fall back to the default, with a warning in the log.
 
 | Variable | Default | Description |
-|---|---|---|
+| --- | --- | --- |
 | `PUID` / `PGID` | `1000` | User and group the app runs as (never root); on start the `/models`, `/data` and `/output` folders are handed to them. Must be non-zero numbers, otherwise the container refuses to start. Ignored when the container is started as a non-root `user:` |
 | `DEFAULT_LANG` | `en` | Default language in the Studio and for `/v1/audio/speech` |
 | `DEFAULT_VOICE` | `M3` | Default voice in the Studio and for `/v1/audio/speech`: `M1`–`M5`, `F1`–`F5` or a custom voice (case-sensitive) |
@@ -110,7 +110,7 @@ Languages: `ar bg cs da de el en es et fi fr hi hr hu id it ja ko lt lv nl pl pt
 Documents are converted one part at a time, with a pause between parts. Choose the **CPU load** mode when you start a document; you can change it while it runs.
 
 | Mode | Pause | Use when |
-|---|---|---|
+| --- | --- | --- |
 | Turbo | 0 ms | Fastest; the host has nothing else to do |
 | Balanced | 1500 ms | Default; leaves room for other services |
 | Quiet | 4000 ms | Keeps the CPU cool and fans quiet |
