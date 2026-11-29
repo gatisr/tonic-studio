@@ -4,3 +4,4 @@
 /output
 /.claude/worktrees
 /target*
+.DS_Store
