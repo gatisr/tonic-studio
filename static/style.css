@@ -390,6 +390,9 @@ ul.about-text { padding-left: 1.25rem; display: grid; gap: .3rem; }
 .norm-json { margin: 0; background: var(--surface); }
 .norm-json-body { display: grid; gap: .35rem; padding: .75rem; }
 .norm-json-body .field { margin-bottom: .5rem; }
+.norm-about p { margin: 0 0 .35rem; }
+.norm-about ul { margin: 0; padding-left: 1.1rem; display: grid; gap: .15rem; }
+.norm-about code { font-size: .9em; }
 .norm-json label .muted { font-weight: 400; }
 .norm-json .hint.error { color: var(--err); margin: 0; }
 .norm-json .hint.error:empty { display: none; }

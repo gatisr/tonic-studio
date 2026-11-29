@@ -28,6 +28,30 @@
       }
     },
     {
+      // Same, built against ../tonic-text by the task (which also restores Cargo.lock).
+      "name": "Debug server (local tonic-text)",
+      "type": "lldb",
+      "request": "launch",
+      "preLaunchTask": "Build (debug, local tonic-text)",
+      "program": "${workspaceFolder}/target/debug/tonic-studio",
+      "cwd": "${workspaceFolder}",
+      "terminal": "console",
+      "env": {
+        "PORT": "7789",
+        "MODELS_DIR": "${workspaceFolder}/models",
+        "DATA_DIR": "${workspaceFolder}/data",
+        "OUTPUT_DIR": "${workspaceFolder}/output",
+        "DEFAULT_THROTTLE_MS": "0",
+        "RUST_LOG": "info,tonic_studio=debug,tower_http=debug,ort=error",
+        "RUST_BACKTRACE": "1"
+      },
+      "serverReadyAction": {
+        "pattern": "listening on http://\\S+:(\\d+)",
+        "uriFormat": "http://localhost:%s/",
+        "action": "openExternally"
+      }
+    },
+    {
       "name": "Debug unit tests",
       "type": "lldb",
       "request": "launch",

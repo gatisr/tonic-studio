@@ -18,6 +18,38 @@
       "problemMatcher": ["$rustc"]
     },
     {
+      // The "(local tonic-text)" tasks build against ../tonic-text (.vscode/tonic-text-local.toml),
+      // then `cargo metadata` puts Cargo.lock back to the pinned git rev, so it is never committed
+      // pointing at a local path.
+      "label": "Run server (release, local tonic-text)",
+      "type": "shell",
+      "command": "cargo build --release --config .vscode/tonic-text-local.toml; s=$?; cargo metadata --format-version 1 >/dev/null; [ $s -eq 0 ] && target/release/tonic-studio",
+      "options": {
+        "env": {
+          "PORT": "7789",
+          "MODELS_DIR": "${workspaceFolder}/models",
+          "DATA_DIR": "${workspaceFolder}/data",
+          "OUTPUT_DIR": "${workspaceFolder}/output",
+          "RUST_LOG": "info,ort=error"
+        }
+      },
+      "isBackground": true,
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "Build (debug, local tonic-text)",
+      "type": "shell",
+      "command": "cargo build --bin=tonic-studio --config .vscode/tonic-text-local.toml; s=$?; cargo metadata --format-version 1 >/dev/null; exit $s",
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "cargo test (local tonic-text)",
+      "type": "shell",
+      "command": "cargo test --config .vscode/tonic-text-local.toml; s=$?; cargo metadata --format-version 1 >/dev/null; exit $s",
+      "group": "test",
+      "problemMatcher": ["$rustc"]
+    },
+    {
       "label": "cargo test",
       "type": "shell",
       "command": "cargo test",

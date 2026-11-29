@@ -25,8 +25,8 @@ rust-embed = "8.14.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
-# Local checkout instead of this rev: see "Trying changes in a project that uses it" in the tonic-text README.
-tonic-text = { git = "https://github.com/gatisr/tonic-text", rev = "5b5078e181431dc7af013dd40643bb39e341a822" }
+# Local checkout instead of this tag: the "(local tonic-text)" VS Code tasks, or see "Trying changes in a project that uses it" in the tonic-text README.
+tonic-text = { git = "https://github.com/gatisr/tonic-text", tag = "v1.1.0" }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 tokio-util = { version = "0.7.20", features = ["io", "io-util"] }

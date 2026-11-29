@@ -1,0 +1,4 @@
+# Build against a local ../tonic-text checkout instead of the git version pinned in Cargo.toml.
+# Used by the "(local tonic-text)" tasks, which restore Cargo.lock right after building.
+[patch."https://github.com/gatisr/tonic-text"]
+tonic-text = { path = "../tonic-text" }

@@ -17,7 +17,8 @@ use crate::preprocess::{self, ActiveRules};
 #[derive(Debug, Serialize, ToSchema)]
 pub struct Normalizers {
     /// The rules as written (`{"<lang>" | "*": {"replace": [[from, to]], "regex": [[pattern,
-    /// replacement]], "numbers": {..}, "letters": {..}, "abbreviations": {"never_end": [..],
+    /// replacement]], "numbers": {..}, "letters": {..}, "questions": {"enabled": bool, "prefix": "..",
+    /// "question_words": [..], "lead": [..], "prepositions": [..], "subordinators": [..]}, "abbreviations": {"never_end": [..],
     /// "may_end": [..]}, "chapter_words": [..], "max_chunk_len": n, "sample": ".."}}`, format of
     /// `src/normalizers.json`).
     #[schema(value_type = Object)]

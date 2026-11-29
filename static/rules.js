@@ -9,10 +9,21 @@ const NORM_KINDS = {
   replace: ['Replacements', 'text', 'replacement', 'Add replacement', 'Exact text, replaced everywhere it appears. An empty replacement removes the text.'],
   regex: ['Regex', 'pattern', 'replacement', 'Add regex rule', 'Rust regex syntax (not JavaScript): (?i) ignores case, \\b is a word boundary, $1 or ${1} inserts a group. Accented letters such as é are split into a base letter plus accent first, so don\'t put them inside [ ]. Errors show under Try it.'],
 };
-// section -> [title, what it does, JSON type]
+// section -> [title, what it does, JSON type, longer help (trusted HTML, optional)]
 const NORM_JSON = {
   numbers: ['Numbers', 'digits → words', 'object'],
   letters: ['Letters', 'acronyms and single letters → letter names', 'object'],
+  questions: ['Questions', 'yes/no questions → question particle', 'object', `<p>The model reads "?" like ".", so a yes/no question sounds like a statement.
+    This puts the language's question particle in front: <i>Tu nāksi?</i> → <i>Vai tu nāksi?</i>
+    A question that already is one is left alone, and so is anything unclear (a wrong particle can change the meaning).</p>
+    <ul>
+      <li><code>enabled</code>: <code>false</code> turns it off (the switch below)</li>
+      <li><code>prefix</code>: the particle, lowercase (<i>vai</i>)</li>
+      <li><code>question_words</code>: words that already make a question when among the first two (<i>Kur tu biji? Tu kur biji?</i>) or alone at the end (<i>Ejam, vai ne?</i>)</li>
+      <li><code>lead</code>: conjunctions and interjections that stay before the particle (<i>Bet vai tu nāksi?</i>)</li>
+      <li><code>prepositions</code>: looked past for a question word (<i>Ar ko tu runāji?</i>)</li>
+      <li><code>subordinators</code>: start a side clause, so the particle goes to the main one (<i>Ja būs laiks, vai tu nāksi?</i>)</li>
+    </ul>`],
   abbreviations: ['Abbreviations', 'words whose "." doesn\'t end a sentence', 'object'],
   chapter_words: ['Chapter words', 'words that start a heading line, e.g. ["chapter"] for "Chapter 3"', 'array'],
   max_chunk_len: ['Max chunk length', 'characters per model call, for scripts that need shorter input', 'number'],
@@ -119,16 +130,18 @@ function renderRules() {
 function renderJson() {
   const r = norm.rules[norm.lang];
   for (const d of $('#norm-json').querySelectorAll('details')) norm.open[d.open ? 'add' : 'delete'](d.dataset.sec); // keep open across re-renders
-  $('#norm-json').innerHTML = Object.entries(NORM_JSON).map(([sec, [title, what, type]]) => {
+  $('#norm-json').innerHTML = Object.entries(NORM_JSON).map(([sec, [title, , type, about]]) => {
     const key = `${norm.lang}:${sec}`, bad = norm.bad.has(key);
     const text = bad ? norm.bad.get(key) : r[sec] == null ? '' : typeof r[sec] === 'string' ? r[sec] : JSON.stringify(r[sec], null, 2);
     const attrs = `id="norm-json-${sec}" data-sec="${sec}" aria-describedby="norm-json-${sec}-err"${bad ? ' aria-invalid="true"' : ''}`;
+    const on = sec !== 'questions' ? '' : `<label class="check" data-on${r.questions && typeof r.questions === 'object' ? '' : ' hidden'}>
+        <input type="checkbox" id="norm-questions-on"${r.questions?.enabled === false ? '' : ' checked'}> On <span class="muted">(off keeps the word lists)</span></label>`;
     const keep = sec !== 'letters' ? '' : `<div class="field" data-keep${r.letters && typeof r.letters === 'object' ? '' : ' hidden'}>
         <label for="norm-keep">Keep as words <span class="muted">(never spelled out; one word or regex per line, matched whole and case-sensitively)</span></label>
         <textarea id="norm-keep" class="mono" rows="6" spellcheck="false">${esc((r.letters?.keep || []).join('\n'))}</textarea></div>`;
     return `<details class="advanced norm-json" data-sec="${sec}"${norm.open.has(sec) ? ' open' : ''}>
-      <summary>${title} <span class="muted">· ${what}${r[sec] == null ? ' · not set' : ''}</span></summary>
-      <div class="norm-json-body">${keep}
+      <summary>${title} <span class="muted">${secNote(sec, r)}</span></summary>
+      <div class="norm-json-body">${about ? `<div class="hint norm-about">${about}</div>` : ''}${on}${keep}
         <label for="norm-json-${sec}">${title}${type === 'object' || type === 'array' ? ' (JSON)' : ''} <span class="muted">empty = not used</span></label>
         ${type === 'number' ? `<input type="number" step="1" ${attrs} value="${esc(text)}">`
           : `<textarea class="${type === 'string' ? '' : 'mono'}" rows="${type === 'object' ? 14 : 3}" spellcheck="false" ${attrs}>${esc(text)}</textarea>`}
@@ -136,6 +149,9 @@ function renderJson() {
       </div></details>`;
   }).join('');
 }
+// Summary note: what the section does, and whether it is in use.
+const secNote = (sec, r) => `· ${NORM_JSON[sec][1]}${r[sec] == null ? ' · not set' : r[sec].enabled === false ? ' · off' : ''}`;
+const showNote = (sec, r) => { $(`#norm-json details[data-sec="${sec}"] summary .muted`).textContent = secNote(sec, r); };
 function jsonError(text, type) {
   const what = { object: 'a JSON object: { … }', array: 'a JSON list: [ … ]', number: 'a whole number' }[type];
   if (type === 'number' && !text.trim()) return `Must be ${what}`; // unparsable number input: its value reads empty
@@ -225,6 +241,12 @@ $('#norm-json').addEventListener('input', (e) => {
     if (!norm.bad.has(`${norm.lang}:letters`)) json.value = JSON.stringify(r.letters, null, 2);
     return normChanged();
   }
+  if (e.target.id === 'norm-questions-on') {
+    if (e.target.checked) delete r.questions.enabled; else r.questions.enabled = false;
+    if (!norm.bad.has(`${norm.lang}:questions`)) $('#norm-json-questions').value = JSON.stringify(r.questions, null, 2);
+    showNote('questions', r);
+    return normChanged();
+  }
   const sec = e.target.dataset.sec;
   if (!sec) return;
   // sample is plain text; a number input reports unparsable text as badInput with an empty value.
@@ -236,10 +258,15 @@ $('#norm-json').addEventListener('input', (e) => {
   else {
     norm.bad.delete(key);
     if (text.trim()) r[sec] = type === 'string' ? text : JSON.parse(text); else delete r[sec];
+    showNote(sec, r);
     if (sec === 'letters') {
       const keep = $('[data-keep]', $('#norm-json'));
       keep.hidden = !r.letters;
       $('#norm-keep').value = (r.letters?.keep || []).join('\n');
+    }
+    if (sec === 'questions') {
+      $('[data-on]', $('#norm-json')).hidden = !r.questions;
+      $('#norm-questions-on').checked = r.questions?.enabled !== false;
     }
   }
   normChanged();
