@@ -2329,6 +2329,7 @@ dependencies = [
  "base64",
  "futures",
  "id3",
+ "libc",
  "mime_guess",
  "mp3lame-encoder",
  "ndarray",
@@ -2359,8 +2360,8 @@ dependencies = [
 
 [[package]]
 name = "tonic-text"
-version = "1.1.0"
-source = "git+https://github.com/gatisr/tonic-text?tag=v1.1.0#79f1d156fbcfa1d38e71d0e99e9fbd4e9941e80b"
+version = "1.2.0"
+source = "git+https://github.com/gatisr/tonic-text?tag=v1.2.0#43f3e56a06f196de116a234d15c9afb91a2a950e"
 dependencies = [
  "anyhow",
  "regex",

@@ -13,6 +13,7 @@ axum = { version = "0.8.9", features = ["multipart", "macros"] }
 base64 = "0.23.1"
 futures = "0.3.34"
 id3 = "1.17.4"
+libc = "0.2.191" # geteuid for --drop-root
 mime_guess = "2.0.5"
 mp3lame-encoder = "0.3.0"
 ndarray = "0.17.2"
@@ -26,7 +27,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
 # Local checkout instead of this tag: the "(local tonic-text)" VS Code tasks, or see "Trying changes in a project that uses it" in the tonic-text README.
-tonic-text = { git = "https://github.com/gatisr/tonic-text", tag = "v1.1.0" }
+tonic-text = { git = "https://github.com/gatisr/tonic-text", tag = "v1.2.0" }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 tokio-util = { version = "0.7.20", features = ["io", "io-util"] }
@@ -47,3 +48,7 @@ regex = "1.13.2"
 # our own crate stays unoptimized for good breakpoints.
 [profile.dev.package."*"]
 opt-level = 3
+
+# Smaller binary (and Docker image): no symbol tables.
+[profile.release]
+strip = true
