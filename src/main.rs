@@ -34,9 +34,13 @@ fn drop_root(cfg: &Config) -> anyhow::Result<()> {
     }
     let id = |key| match std::env::var(key).ok().filter(|v| !v.is_empty()) {
         None => Ok(1000),
-        Some(v) => v.parse::<u32>().ok().filter(|&n| n > 0 && !v.starts_with('+')).ok_or_else(|| {
-            anyhow::anyhow!("PUID and PGID must be non-zero numbers (got {key}={v})")
-        }),
+        Some(v) => v
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n > 0 && !v.starts_with('+'))
+            .ok_or_else(|| {
+                anyhow::anyhow!("PUID and PGID must be non-zero numbers (got {key}={v})")
+            }),
     };
     let (uid, gid) = (id("PUID")?, id("PGID")?);
     for dir in [&cfg.models_dir, &cfg.data_dir, &cfg.output_dir] {
