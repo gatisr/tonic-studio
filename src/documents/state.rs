@@ -79,6 +79,8 @@ impl JobManager {
             done_chunks: j.done_chunks,
             percent,
             total_duration_ms: j.total_duration_ms,
+            total_synth_ms: j.total_synth_ms,
+            total_wall_ms: j.total_wall_ms,
             speed_factor,
             eta_secs,
             current_chunk_idx: current.as_ref().map(|c| c.0),

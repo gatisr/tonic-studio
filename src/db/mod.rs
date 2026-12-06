@@ -1,7 +1,8 @@
 //! SQLite persistence.
 //!
 //! All methods are synchronous and hold the connection lock only for one statement/transaction.
-//! Job counters (`total_chunks`, `done_chunks`, `total_duration_ms`) are recomputed from `chunks`
+//! Job counters (`total_chunks`, `done_chunks`, `total_duration_ms`, `total_synth_ms`,
+//! `total_wall_ms`) are recomputed from `chunks`
 //! inside every chunk-mutating transaction, so they never drift.
 use std::path::Path;
 use std::str::FromStr;
@@ -10,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 
 mod chunks;
@@ -19,7 +20,7 @@ mod jobs;
 mod tests;
 
 /// Bump on any schema change (`PRAGMA user_version`).
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS jobs (
     id                TEXT PRIMARY KEY,
@@ -40,7 +41,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     output_mp3_path   TEXT,
     created_at        INTEGER NOT NULL,
     updated_at        INTEGER NOT NULL,
-    priority          INTEGER NOT NULL DEFAULT 0
+    priority          INTEGER NOT NULL DEFAULT 0,
+    total_synth_ms    INTEGER NOT NULL DEFAULT 0,
+    total_wall_ms     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
 CREATE TABLE IF NOT EXISTS chapters (
@@ -66,6 +69,8 @@ CREATE TABLE IF NOT EXISTS chunks (
     status         TEXT NOT NULL,
     duration_ms    INTEGER,
     error          TEXT,
+    synth_ms       INTEGER,
+    wall_ms        INTEGER,
     PRIMARY KEY (job_id, chunk_idx)
 );
 CREATE INDEX IF NOT EXISTS chunks_status ON chunks(job_id, status);
@@ -168,6 +173,11 @@ pub struct Job {
     pub updated_at: i64,
     /// Queue order: higher first, then oldest first (see `queue`).
     pub priority: i64,
+    /// Sum of the done chunks' conversion time (synthesis + encoding, no pauses between parts);
+    /// 0 if a done chunk has no timing (finished before the v2 upgrade).
+    pub total_synth_ms: i64,
+    /// Sum of the done chunks' elapsed time, incl. the pause before each one; 0 like above.
+    pub total_wall_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
@@ -210,7 +220,7 @@ pub struct ChunkRow {
 
 const JOB_COLS: &str = "id, title, author, voice, lang, steps, speed, bitrate_kbps, throttle_ms, \
     status, total_chunks, done_chunks, total_duration_ms, error_message, error_chunk_idx, \
-    output_mp3_path, created_at, updated_at, priority";
+    output_mp3_path, created_at, updated_at, priority, total_synth_ms, total_wall_ms";
 const QUEUE_SQL: &str =
     "SELECT id FROM jobs WHERE status = 'queued' ORDER BY priority DESC, created_at, rowid";
 const CHAPTER_COLS: &str =
@@ -239,6 +249,8 @@ fn job_from_row(r: &Row) -> rusqlite::Result<Job> {
         created_at: r.get(16)?,
         updated_at: r.get(17)?,
         priority: r.get(18)?,
+        total_synth_ms: r.get(19)?,
+        total_wall_ms: r.get(20)?,
     })
 }
 
@@ -281,6 +293,11 @@ fn refresh_counters(tx: &Transaction, job_id: &str) -> Result<()> {
             done_chunks = (SELECT COUNT(*) FROM chunks WHERE job_id = ?1 AND status = 'done'),
             total_duration_ms = (SELECT COALESCE(SUM(duration_ms), 0) FROM chunks
                                  WHERE job_id = ?1 AND status = 'done'),
+            -- 0 while a done chunk predates timing (v1 upgrade), so no skewed speed is shown.
+            total_synth_ms = (SELECT IIF(COUNT(synth_ms) = COUNT(*), COALESCE(SUM(synth_ms), 0), 0)
+                              FROM chunks WHERE job_id = ?1 AND status = 'done'),
+            total_wall_ms = (SELECT IIF(COUNT(wall_ms) = COUNT(*), COALESCE(SUM(wall_ms), 0), 0)
+                             FROM chunks WHERE job_id = ?1 AND status = 'done'),
             updated_at = ?2
          WHERE id = ?1",
         params![job_id, now()],
@@ -315,19 +332,30 @@ impl Db {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", true)?;
-        // No migrations: a database from a different schema version is refused, not misread.
-        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version != 0 && version != SCHEMA_VERSION {
+        // Only additive migrations; a database from a newer schema version is refused, not misread.
+        // One write-locked transaction: a crash mid-migration must not leave added columns under
+        // the old version, and a second process opening the file meanwhile waits, then sees v2.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version == 1 {
+            tx.execute_batch(
+                "ALTER TABLE jobs ADD COLUMN total_synth_ms INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE jobs ADD COLUMN total_wall_ms INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE chunks ADD COLUMN synth_ms INTEGER;
+                 ALTER TABLE chunks ADD COLUMN wall_ms INTEGER;",
+            )?;
+        } else if version != 0 && version != SCHEMA_VERSION {
             bail!(
                 "database schema v{version} is not supported (this build uses v{SCHEMA_VERSION}); \
                  move studio.db away to start fresh"
             );
         }
-        conn.execute_batch(SCHEMA)?;
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.execute_batch(SCHEMA)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 

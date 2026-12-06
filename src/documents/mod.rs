@@ -90,6 +90,13 @@ pub struct JobView {
     pub percent: f64,
     /// Audio generated so far (done chunks incl. pauses).
     pub total_duration_ms: i64,
+    /// Time spent converting the done chunks (synthesis + encoding, without the pauses between
+    /// parts), so `total_duration_ms / total_synth_ms` is the speed of the speech engine itself.
+    /// 0 (like `total_wall_ms`) when some done chunks finished before timing was recorded.
+    pub total_synth_ms: i64,
+    /// Elapsed time of the done chunks incl. the pauses between parts (not merging or waiting
+    /// in the queue).
+    pub total_wall_ms: i64,
     /// Audio seconds generated per wall-clock second in the current run; `null` when not running.
     pub speed_factor: Option<f64>,
     /// Estimated seconds left (recent chunk average); `null` when not running.

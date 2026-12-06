@@ -1,4 +1,4 @@
-import { $, api, esc, fmtBytes, fmtDur, store } from './core.js';
+import { $, api, esc, fmtBytes, fmtDur, fmtMs, fmtSpeed, store } from './core.js';
 import { loadConfig } from './status.js';
 import { THROTTLE_PRESETS, throttleOptions } from './form.js';
 import { loadFiles } from './files.js';
@@ -30,11 +30,15 @@ export const livePos = (id) => { try { return JSON.parse(store.get(liveKey(id)))
 
 function liveHtml(j) {
   const pct = Math.max(0, Math.min(100, j.percent || 0));
+  const speed = fmtSpeed(j.total_duration_ms, j.total_synth_ms);
   const stats = [
-    `${pct.toFixed(1)}%`, `${j.done_chunks}/${j.total_chunks} chunks`, `${fmtDur(j.total_duration_ms)} of audio`,
-    j.speed_factor != null ? `${j.speed_factor.toFixed(1)}× real time` : '',
-    j.status === 'running' && j.eta_secs != null ? `ETA ${fmtDur(j.eta_secs * 1000)}` : '',
-  ].filter(Boolean).map((s) => `<span>${esc(s)}</span>`).join('');
+    [`${pct.toFixed(1)}%`], [`${j.done_chunks}/${j.total_chunks} chunks`], [`${fmtDur(j.total_duration_ms)} of audio`],
+    [j.total_synth_ms > 0 && `${fmtMs(j.total_synth_ms)} converting${speed && ` · ${speed} real time`}`,
+      'Time spent converting the finished parts, without the pauses between them; speed = audio length ÷ conversion time'],
+    [j.total_wall_ms > 0 && `${fmtMs(j.total_wall_ms)} incl. pauses`, 'Time of the finished parts including the pauses between them'],
+    [j.status === 'running' && j.eta_secs != null && `ETA ${fmtDur(j.eta_secs * 1000)}`],
+  ].filter(([t]) => t)
+    .map(([t, title]) => `<span${title ? ` title="${esc(title)}"` : ''}>${esc(t)}</span>`).join('');
   return `<div class="bar" role="progressbar" aria-label="Progress of ${esc(j.title)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct.toFixed(0)}"><div style="width:${pct}%"></div></div>
     <div class="stats">${stats}</div>
     ${j.status === 'queued' && j.queue_position ? `<p class="snippet">Waiting · #${j.queue_position} in queue${runningJob() ? ` · after “${esc(runningJob().title)}”` : ''}</p>` : ''}

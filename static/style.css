@@ -277,6 +277,7 @@ h2[tabindex="-1"]:focus { outline: none; }
 .act-status.s4 { color: var(--warn); background: var(--warn-bg); }
 .act-status.s5 { color: var(--err); background: color-mix(in srgb, var(--err) 12%, transparent); }
 .act-dur { text-align: right; color: var(--muted); }
+.act-dur small { display: block; font-size: .72rem; font-weight: 400; color: var(--muted); }
 .act-dur.slow { color: var(--text); font-weight: 600; }
 .act-time { text-align: right; color: var(--muted); white-space: nowrap; }
 .act-client { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

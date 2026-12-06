@@ -106,15 +106,23 @@ impl Db {
         Ok(())
     }
 
-    /// `duration_ms` = encoded audio length incl. the trailing pause. Only a chunk still
+    /// `duration_ms` = encoded audio length incl. the trailing pause; `synth_ms` = time spent
+    /// converting it; `wall_ms` = `synth_ms` plus the pause before the chunk. Only a chunk still
     /// `processing`: one edited meanwhile (pending again) keeps its new text and is redone.
-    pub fn mark_chunk_done(&self, job_id: &str, idx: i64, duration_ms: i64) -> Result<bool> {
+    pub fn mark_chunk_done(
+        &self,
+        job_id: &str,
+        idx: i64,
+        duration_ms: i64,
+        synth_ms: i64,
+        wall_ms: i64,
+    ) -> Result<bool> {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         let n = tx.execute(
-            "UPDATE chunks SET status = 'done', duration_ms = ?3, error = NULL
+            "UPDATE chunks SET status = 'done', duration_ms = ?3, synth_ms = ?4, wall_ms = ?5, error = NULL
              WHERE job_id = ?1 AND chunk_idx = ?2 AND status = 'processing'",
-            params![job_id, idx, duration_ms],
+            params![job_id, idx, duration_ms, synth_ms, wall_ms],
         )?;
         refresh_counters(&tx, job_id)?;
         tx.commit()?;

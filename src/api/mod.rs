@@ -279,6 +279,21 @@ pub(crate) async fn read_form(req: Request) -> Result<Form, ApiError> {
 /// Wire everything: data dirs, DB, style store, scheduler (loader = ensure_models +
 /// styles.reload + OnnxBackend::load), job manager, then serve.
 pub async fn serve(config: Config) -> anyhow::Result<()> {
+    serve_with(config, |cfg| {
+        Ok(Box::new(OnnxBackend::load(
+            &cfg.models_dir,
+            cfg.ort_threads,
+        )?))
+    })
+    .await
+}
+
+/// [`serve`] with another synthesis backend (e.g. a CoreML one). `load_backend` runs on
+/// the inference thread after the models are downloaded.
+pub async fn serve_with<F>(config: Config, load_backend: F) -> anyhow::Result<()>
+where
+    F: FnOnce(&Config) -> anyhow::Result<Box<dyn SynthBackend>> + Send + 'static,
+{
     let config = Arc::new(config);
     let custom_dir = config.custom_styles_dir();
     for dir in [&config.data_dir, &config.output_dir, &custom_dir] {
@@ -311,9 +326,9 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
                 cfg.default_voice
             );
         }
-        let backend = OnnxBackend::load(&cfg.models_dir, cfg.ort_threads)?;
+        let backend = load_backend(&cfg)?;
         tracing::info!("engine ready ({} voices)", st.len());
-        Ok(Box::new(backend) as Box<dyn SynthBackend>)
+        Ok(backend)
     });
     let jobs = JobManager::new(db, scheduler.clone(), styles.clone(), config.clone());
     jobs.start()?;

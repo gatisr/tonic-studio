@@ -1,4 +1,4 @@
-import { $, api, esc, fmtDur, setStatus } from './core.js';
+import { $, api, esc, fmtDur, fmtMs, fmtSpeed, setStatus } from './core.js';
 import { jobs } from './jobs.js';
 import { view } from './router.js';
 
@@ -43,7 +43,6 @@ function describe(e) {
   }
   return e.status >= 400 ? 'Rejected request' : 'API call';
 }
-const fmtMs = (ms) => (ms < 1000 ? `${ms} ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)} s` : fmtDur(ms));
 function ago(ts, now) {
   const s = (now - ts) / 1000;
   if (s < 45) return 'just now';
@@ -61,13 +60,14 @@ const actMatches = (e, q, src) => (activity.show === 'all' || e.status >= 400)
   && (!q || [describe(e), e.method, e.path, e.status, e.client, e.error].join(' ').toLowerCase().includes(q));
 
 function actRow(e, now, isNew) {
+  const speed = e.audio_ms ? fmtSpeed(e.audio_ms, e.duration_ms) : '';
   const d = new Date(e.ts_ms), err = e.status >= 400, text = STATUS_TEXT[e.status] || '';
   return `<details class="act${err ? ' err' : ''}${isNew ? ' new' : ''}" data-id="${e.id}"${activity.open.has(e.id) ? ' open' : ''}>
     <summary>
       <span class="act-main"><span class="act-what">${esc(describe(e))}</span>
         <span class="act-path">${esc(e.method)} ${esc(e.path)}</span>${e.error ? `<span class="act-err">${esc(e.error)}</span>` : ''}</span>
       <span class="act-status s${Math.floor(e.status / 100)}" title="${esc(text)}"><span aria-hidden="true">${err ? '✕' : '✓'}</span> ${e.status}</span>
-      <span class="act-dur${e.duration_ms >= 5000 ? ' slow' : ''}">${fmtMs(e.duration_ms)}</span>
+      <span class="act-dur${e.duration_ms >= 5000 ? ' slow' : ''}">${fmtMs(e.duration_ms)}${speed ? `<small title="Audio length ÷ duration">${esc(speed)}</small>` : ''}</span>
       <time class="act-time" datetime="${d.toISOString()}" data-ts="${e.ts_ms}" title="${esc(d.toLocaleString())}">${ago(e.ts_ms, now)}</time>
       <span class="act-client">${esc(clientName(e.client))}</span>
     </summary>
@@ -77,6 +77,7 @@ function actRow(e, now, isNew) {
       <dt>Status</dt><dd>${e.status} ${esc(text)}</dd>
       ${e.error ? `<dt>Error</dt><dd class="e">${esc(e.error)}</dd>` : ''}
       <dt>Duration</dt><dd>${fmtMs(e.duration_ms)} <span class="muted">until the response started</span></dd>
+      ${e.audio_ms ? `<dt>Audio</dt><dd>${fmtMs(e.audio_ms)}${speed ? ` · ${speed} real time <span class="muted">audio length ÷ duration</span>` : ''}</dd>` : ''}
       <dt>Client</dt><dd>${esc(e.client || 'No User-Agent sent')}</dd>
     </dl>
   </details>`;

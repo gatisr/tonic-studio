@@ -196,8 +196,9 @@ impl JobManager {
             }
             self.db.mark_chunk_processing(id, idx)?;
             self.emit(id);
-            let samples = match self.synth_with_retries(&job, &chunk.text, token).await {
-                Ok(s) => s,
+            let (samples, synth_t0) = match self.synth_with_retries(&job, &chunk.text, token).await
+            {
+                Ok(r) => r,
                 Err(Stop::Cancelled) => {
                     self.db.reset_processing(id)?;
                     return Ok(());
@@ -231,7 +232,11 @@ impl JobManager {
                 Ok(ms)
             })
             .await??;
-            if self.db.mark_chunk_done(id, idx, duration_ms)?
+            let synth_ms = synth_t0.elapsed().as_millis() as i64;
+            let wall_ms = t0.elapsed().as_millis() as i64; // t0 is before the pause
+            if self
+                .db
+                .mark_chunk_done(id, idx, duration_ms, synth_ms, wall_ms)?
                 && let Some(a) = self.active().as_mut()
             {
                 a.audio_ms += duration_ms;
@@ -262,13 +267,13 @@ impl JobManager {
     }
 
     /// Up to [`MAX_ATTEMPTS`] attempts (backoff between them); engine `NotReady` waits without
-    /// counting.
+    /// counting. Returns the samples and when the successful attempt started.
     async fn synth_with_retries(
         &self,
         job: &Job,
         text: &str,
         token: &CancellationToken,
-    ) -> Result<Vec<f32>, Stop> {
+    ) -> Result<(Vec<f32>, Instant), Stop> {
         let limit = Duration::from_secs(self.config.chunk_timeout_secs);
         let mut failures = 0;
         loop {
@@ -280,6 +285,7 @@ impl JobManager {
                 speed: job.speed,
                 silence_s: 0.0,
             };
+            let started = Instant::now();
             let synth =
                 self.scheduler
                     .synth_timed(Priority::Document, req, token.child_token(), limit);
@@ -289,7 +295,7 @@ impl JobManager {
                 r = synth => r,
             };
             let (msg, wait) = match res {
-                Ok(samples) => return Ok(samples),
+                Ok(samples) => return Ok((samples, started)),
                 Err(SynthError::NotReady) => (None, Duration::from_secs(2)),
                 // The engine itself failed to load: not this chunk's fault, so don't count it
                 // (the banner shows the engine error; a restart recovers the job).

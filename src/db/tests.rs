@@ -72,14 +72,22 @@ fn chunk_lifecycle_counters_and_next_unfinished() {
         ChunkStatus::Processing
     );
     assert_eq!(db.next_unfinished_chunk(&id).unwrap().unwrap().chunk_idx, 0);
-    assert!(db.mark_chunk_done(&id, 0, 1000).unwrap());
+    assert!(db.mark_chunk_done(&id, 0, 1000, 10, 100).unwrap());
     db.mark_chunk_skipped(&id, 1).unwrap();
     // Only a `processing` chunk can become done (an edit may have reset it meanwhile).
-    assert!(!db.mark_chunk_done(&id, 3, 500).unwrap());
+    assert!(!db.mark_chunk_done(&id, 3, 500, 10, 100).unwrap());
     db.mark_chunk_processing(&id, 3).unwrap();
-    assert!(db.mark_chunk_done(&id, 3, 500).unwrap());
+    assert!(db.mark_chunk_done(&id, 3, 500, 25, 100).unwrap());
     let job = db.get_job(&id).unwrap().unwrap();
-    assert_eq!((job.done_chunks, job.total_duration_ms), (2, 1500));
+    assert_eq!(
+        (
+            job.done_chunks,
+            job.total_duration_ms,
+            job.total_synth_ms,
+            job.total_wall_ms
+        ),
+        (2, 1500, 35, 200)
+    );
     assert_eq!(db.next_unfinished_chunk(&id).unwrap().unwrap().chunk_idx, 2);
     db.mark_chunk_failed(&id, 2, "boom").unwrap();
     let c = db.chunk(&id, 2).unwrap().unwrap();
@@ -106,10 +114,10 @@ fn chunk_lifecycle_counters_and_next_unfinished() {
 
     for i in [0, 2, 4] {
         db.mark_chunk_processing(&id, i).unwrap();
-        db.mark_chunk_done(&id, i, 100).unwrap();
+        db.mark_chunk_done(&id, i, 100, 10, 100).unwrap();
     }
     assert!(db.next_unfinished_chunk(&id).unwrap().is_none());
-    assert!(!db.mark_chunk_done(&id, 99, 1).unwrap());
+    assert!(!db.mark_chunk_done(&id, 99, 1, 10, 100).unwrap());
 }
 
 #[test]
@@ -162,7 +170,7 @@ fn recovery_modes() {
         let done = setup(&db).id;
         for i in 0..5 {
             db.mark_chunk_processing(&merging, i).unwrap();
-            db.mark_chunk_done(&merging, i, 100).unwrap();
+            db.mark_chunk_done(&merging, i, 100, 10, 100).unwrap();
         }
         db.set_job_status(&running, JobStatus::Running, None, None)
             .unwrap();
@@ -249,7 +257,7 @@ fn persists_across_reopen() {
         let db = Db::open(&path).unwrap();
         let id = setup(&db).id;
         db.mark_chunk_processing(&id, 0).unwrap();
-        db.mark_chunk_done(&id, 0, 700).unwrap();
+        db.mark_chunk_done(&id, 0, 700, 10, 100).unwrap();
         id
     };
     let db = Db::open(&path).unwrap();
@@ -265,4 +273,35 @@ fn persists_across_reopen() {
     let err = Db::open(&path).err().unwrap().to_string();
     assert!(err.contains("schema v99"), "{err}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn migrates_v1_database() {
+    let conn = Connection::open_in_memory().unwrap();
+    let v1 = SCHEMA
+        .replace(",\n    total_synth_ms    INTEGER NOT NULL DEFAULT 0", "")
+        .replace(",\n    total_wall_ms     INTEGER NOT NULL DEFAULT 0", "")
+        .replace("\n    synth_ms       INTEGER,", "")
+        .replace("\n    wall_ms        INTEGER,", "");
+    assert!(!v1.contains("synth_ms") && !v1.contains("wall_ms"));
+    conn.execute_batch(&v1).unwrap();
+    conn.pragma_update(None, "user_version", 1).unwrap();
+    let db = Db::init(conn).unwrap();
+    let id = setup(&db).id;
+    db.mark_chunk_processing(&id, 0).unwrap();
+    db.mark_chunk_done(&id, 0, 1000, 40, 100).unwrap();
+    let job = db.get_job(&id).unwrap().unwrap();
+    assert_eq!((job.total_synth_ms, job.total_wall_ms), (40, 100));
+    // A chunk done before the upgrade has no timing: totals stay 0 rather than skew the speed.
+    db.conn()
+        .unwrap()
+        .execute(
+            "UPDATE chunks SET synth_ms = NULL, wall_ms = NULL WHERE job_id = ?1",
+            [&id],
+        )
+        .unwrap();
+    db.mark_chunk_processing(&id, 1).unwrap();
+    db.mark_chunk_done(&id, 1, 1000, 40, 100).unwrap();
+    let job = db.get_job(&id).unwrap().unwrap();
+    assert_eq!((job.total_synth_ms, job.total_wall_ms), (0, 0));
 }

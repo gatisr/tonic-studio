@@ -34,7 +34,7 @@ type ApiResult<T> = Result<T, ApiError>;
 #[schema(example = json!({
     "default_lang": "en", "default_voice": "M3", "default_steps": 8, "default_speed": 1.0,
     "default_throttle_ms": 1500, "langs": ["ar", "bg", "cs", "en", "na"], "engine_status": "ok", "engine_error": null,
-    "version": "0.1.0", "build_date": "2026-11-28",
+    "version": "1.3.0", "build_date": "2026-12-06",
     "repository": "https://github.com/gatisr/tonic-studio"
 }))]
 pub struct StudioConfig {

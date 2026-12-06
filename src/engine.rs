@@ -1,5 +1,6 @@
 //! Supertonic 3 ONNX engine, ported from supertonic-py v1.3.1 `core.py`.
 use std::path::Path;
+use std::time::Instant;
 
 use anyhow::{Context, anyhow};
 use ndarray::{Array1, Array2, Array3, ArrayD};
@@ -69,6 +70,17 @@ fn first_f32(out: &SessionOutputs) -> Result<ArrayD<f32>, SynthError> {
     Ok(out[0].try_extract_array::<f32>()?.to_owned())
 }
 
+/// The process-wide ONNX Runtime environment: ort allows only one, so every backend
+/// (e.g. a CoreML one) shares it. Called from the single inference thread.
+pub fn ort_env() -> anyhow::Result<&'static ort::environment::Environment> {
+    static ENV: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
+    if let Some(env) = ENV.get() {
+        return Ok(env);
+    }
+    let env = ort::init().with_name("tonic-studio").build()?;
+    Ok(ENV.get_or_init(|| env))
+}
+
 impl OnnxBackend {
     pub fn load(models_dir: &Path, intra_threads: usize) -> anyhow::Result<Self> {
         let onnx = models_dir.join("onnx");
@@ -85,9 +97,9 @@ impl OnnxBackend {
             &std::fs::read_to_string(onnx.join("unicode_indexer.json"))
                 .context("reading unicode_indexer.json")?,
         )?;
-        let env = ort::init().with_name("tonic-studio").build()?;
+        let env = ort_env()?;
         let session = |name: &str| -> anyhow::Result<Session> {
-            Session::builder(&env)?
+            Session::builder(env)?
                 .with_optimization_level(GraphOptimizationLevel::All)
                 .map_err(|e| anyhow!("{e}"))?
                 .with_intra_threads(intra_threads)
@@ -139,20 +151,24 @@ impl SynthBackend for OnnxBackend {
             Array2::from_shape_vec((1, t), ids).map_err(|e| SynthError::Backend(e.to_string()))?;
         let text_mask = Array3::<f32>::ones((1, 1, t));
 
+        let stage_t0 = Instant::now();
         let dur = first_f32(&self.dp.run(ort::inputs! {
             "text_ids" => TensorRef::from_array_view(&text_ids)?,
             "style_dp" => TensorRef::from_array_view(&style.dp)?,
             "text_mask" => TensorRef::from_array_view(&text_mask)?,
         })?)?;
+        let dp_time = stage_t0.elapsed();
         // Capped: a hostile imported voice (`style_dp`) could ask for an absurd length, and the
         // noise buffer below would abort the process. 1000 chars at 0.7x is well under 300 s.
         let dur = (dur.iter().next().copied().unwrap_or(0.0) / speed).min(300.0);
 
+        let stage_t0 = Instant::now();
         let text_emb = first_f32(&self.text_enc.run(ort::inputs! {
             "text_ids" => TensorRef::from_array_view(&text_ids)?,
             "style_ttl" => TensorRef::from_array_view(&style.ttl)?,
             "text_mask" => TensorRef::from_array_view(&text_mask)?,
         })?)?;
+        let text_enc_time = stage_t0.elapsed();
 
         // B=1: latent_mask is all ones over latent_len (see `sample_noisy_latent`).
         let sr = self.sample_rate as f32;
@@ -169,6 +185,7 @@ impl SynthBackend for OnnxBackend {
         let latent_mask = Array3::<f32>::ones((1, 1, latent_len));
         let total_step = Array1::from_elem(1, steps as f32);
 
+        let stage_t0 = Instant::now();
         for step in 0..steps {
             if cancel.is_cancelled() {
                 return Err(SynthError::Cancelled);
@@ -184,13 +201,26 @@ impl SynthBackend for OnnxBackend {
                 "total_step" => TensorRef::from_array_view(&total_step)?,
             })?)?;
         }
+        let vector_est_time = stage_t0.elapsed();
+        let vector_est_avg = vector_est_time / steps.max(1);
         if cancel.is_cancelled() {
             return Err(SynthError::Cancelled);
         }
 
+        let stage_t0 = Instant::now();
         let wav = first_f32(&self.vocoder.run(ort::inputs! {
             "latent" => TensorRef::from_array_view(&xt)?,
         })?)?;
+        let vocoder_time = stage_t0.elapsed();
+        tracing::debug!(
+            dp_ms = dp_time.as_secs_f64() * 1000.0,
+            text_enc_ms = text_enc_time.as_secs_f64() * 1000.0,
+            vector_est_ms = vector_est_time.as_secs_f64() * 1000.0,
+            vector_est_avg_ms = vector_est_avg.as_secs_f64() * 1000.0,
+            steps,
+            vocoder_ms = vocoder_time.as_secs_f64() * 1000.0,
+            "stage timing"
+        );
         let len = ((dur * sr) as usize).min(wav.len());
         Ok(wav.iter().take(len).map(|s| s.clamp(-1.0, 1.0)).collect())
     }
@@ -210,6 +240,11 @@ mod tests {
     #[test]
     #[ignore]
     fn real_model_smoke() {
+        // Per-stage timings from `synth` (shown with --nocapture).
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("tonic_studio::engine=debug")
+            .with_test_writer()
+            .try_init();
         let dir = models_dir();
         let tmp = std::env::temp_dir().join("tonic-studio-engine-test-custom");
         let styles = StyleStore::load(&dir, &tmp).unwrap();

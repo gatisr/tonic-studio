@@ -1,6 +1,6 @@
 [package]
 name = "tonic-studio"
-version = "0.1.0"
+version = "1.3.0"
 edition = "2024"
 rust-version = "1.92" # ort
 description = "Local Supertonic 3 text-to-speech server: Home Assistant / OpenAI-compatible speech API and an audiobook studio"

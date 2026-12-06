@@ -78,7 +78,10 @@ impl IntoResponse for Synthesized {
         } else {
             "audio/wav"
         };
-        ([(header::CONTENT_TYPE, ctype)], self.bytes).into_response()
+        let mut res = ([(header::CONTENT_TYPE, ctype)], self.bytes).into_response();
+        res.extensions_mut()
+            .insert(super::activity::AudioMs((self.duration_s * 1000.0) as u64));
+        res
     }
 }
 

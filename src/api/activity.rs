@@ -38,7 +38,14 @@ pub struct Entry {
     /// Error message for 4xx/5xx responses.
     #[schema(example = "job or chunk not found")]
     pub error: Option<String>,
+    /// Length of the synthesized audio, for speech responses.
+    #[schema(example = 5340)]
+    pub audio_ms: Option<u64>,
 }
+
+/// Response extension a speech handler sets so the log can show the audio length.
+#[derive(Clone, Copy)]
+pub struct AudioMs(pub u64);
 
 /// Last assigned id + entries.
 #[derive(Debug, Default)]
@@ -117,6 +124,7 @@ pub async fn record(State(st): State<AppState>, req: Request, next: Next) -> Res
             duration_ms,
             client,
             error,
+            audio_ms: res.extensions().get::<AudioMs>().map(|a| a.0),
         });
     }
     res
@@ -178,6 +186,7 @@ mod tests {
                 duration_ms: 1,
                 client: None,
                 error: None,
+                audio_ms: None,
             });
         }
         let r = log.recent();
