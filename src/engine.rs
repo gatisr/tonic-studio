@@ -64,17 +64,17 @@ pub struct OnnxBackend {
 /// What every backend shares: the `tts.json` constants, the text indexer, and the steps around
 /// the diffusion loop. Public so another backend (e.g. CoreML) keeps exactly this math.
 pub struct ModelInfo {
-    pub indexer: UnicodeIndexer,
+    indexer: UnicodeIndexer,
     pub sample_rate: u32,
-    pub base_chunk_size: usize,
-    pub chunk_compress_factor: usize,
-    pub latent_dim: usize,
+    base_chunk_size: usize,
+    chunk_compress_factor: usize,
+    latent_dim: usize,
 }
 
 /// One chunk, encoded and measured, ready for the diffusion loop (batch of 1).
 pub struct Prepared {
     pub text_ids: Array2<i64>,
-    pub text_mask: Array3<f32>,
+    text_mask: Array3<f32>,
     /// Audio length in seconds, capped.
     pub dur: f32,
     /// Latent frames; the latent mask is all ones over them.
