@@ -58,11 +58,27 @@ pub struct OnnxBackend {
     text_enc: Session,
     vector_est: Session,
     vocoder: Session,
-    indexer: UnicodeIndexer,
-    sample_rate: u32,
-    base_chunk_size: usize,
-    chunk_compress_factor: usize,
-    latent_dim: usize,
+    info: ModelInfo,
+}
+
+/// What every backend shares: the `tts.json` constants, the text indexer, and the steps around
+/// the diffusion loop. Public so another backend (e.g. CoreML) keeps exactly this math.
+pub struct ModelInfo {
+    pub indexer: UnicodeIndexer,
+    pub sample_rate: u32,
+    pub base_chunk_size: usize,
+    pub chunk_compress_factor: usize,
+    pub latent_dim: usize,
+}
+
+/// One chunk, encoded and measured, ready for the diffusion loop (batch of 1).
+pub struct Prepared {
+    pub text_ids: Array2<i64>,
+    pub text_mask: Array3<f32>,
+    /// Audio length in seconds, capped.
+    pub dur: f32,
+    /// Latent frames; the latent mask is all ones over them.
+    pub latent_len: usize,
 }
 
 /// First output of a session run as an owned f32 array.
@@ -81,8 +97,9 @@ pub fn ort_env() -> anyhow::Result<&'static ort::environment::Environment> {
     Ok(ENV.get_or_init(|| env))
 }
 
-impl OnnxBackend {
-    pub fn load(models_dir: &Path, intra_threads: usize) -> anyhow::Result<Self> {
+impl ModelInfo {
+    /// Reads `<models_dir>/onnx/tts.json` and `unicode_indexer.json`.
+    pub fn load(models_dir: &Path) -> anyhow::Result<Self> {
         let onnx = models_dir.join("onnx");
         let cfg: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(onnx.join("tts.json")).context("reading tts.json")?,
@@ -93,10 +110,105 @@ impl OnnxBackend {
                 .map(|v| v as usize)
                 .ok_or_else(|| anyhow!("tts.json: missing {a}.{b}"))
         };
-        let indexer = UnicodeIndexer::from_json(
-            &std::fs::read_to_string(onnx.join("unicode_indexer.json"))
-                .context("reading unicode_indexer.json")?,
-        )?;
+        Ok(Self {
+            indexer: UnicodeIndexer::from_json(
+                &std::fs::read_to_string(onnx.join("unicode_indexer.json"))
+                    .context("reading unicode_indexer.json")?,
+            )?,
+            sample_rate: get("ae", "sample_rate")? as u32,
+            base_chunk_size: get("ae", "base_chunk_size")?,
+            chunk_compress_factor: get("ttl", "chunk_compress_factor")?,
+            latent_dim: get("ttl", "latent_dim")?,
+        })
+    }
+
+    /// Channels of the latent: `latent_dim * chunk_compress_factor`.
+    pub fn latent_channels(&self) -> usize {
+        self.latent_dim * self.chunk_compress_factor
+    }
+
+    /// What `synth` returns for text with nothing pronounceable.
+    pub fn silence(&self) -> Vec<f32> {
+        vec![0.0; self.sample_rate as usize / 10]
+    }
+
+    /// Validates the input, encodes the text and runs the duration predictor `dp`.
+    /// `None`: nothing pronounceable, return [`Self::silence`].
+    pub fn prepare(
+        &self,
+        dp: &mut Session,
+        text: &str,
+        lang: &str,
+        style: &Style,
+        speed: f32,
+    ) -> Result<Option<Prepared>, SynthError> {
+        if !is_supported_lang(lang) {
+            return Err(SynthError::InvalidInput(format!(
+                "unsupported language '{lang}'"
+            )));
+        }
+        if !(speed.is_finite() && speed > 0.0) {
+            return Err(SynthError::InvalidInput(format!("invalid speed {speed}")));
+        }
+        let Some(ids) = encode(text, lang, &self.indexer) else {
+            return Ok(None);
+        };
+        let t = ids.len();
+        let text_ids =
+            Array2::from_shape_vec((1, t), ids).map_err(|e| SynthError::Backend(e.to_string()))?;
+        let text_mask = Array3::<f32>::ones((1, 1, t));
+        let dur = first_f32(&dp.run(ort::inputs! {
+            "text_ids" => TensorRef::from_array_view(&text_ids)?,
+            "style_dp" => TensorRef::from_array_view(&style.dp)?,
+            "text_mask" => TensorRef::from_array_view(&text_mask)?,
+        })?)?;
+        // Capped: a hostile imported voice (`style_dp`) could ask for an absurd length, and the
+        // noise buffer would abort the process. 1000 chars at 0.7x is well under 300 s.
+        let dur = (dur.iter().next().copied().unwrap_or(0.0) / speed).min(300.0);
+        let chunk = (self.base_chunk_size * self.chunk_compress_factor) as f32;
+        let latent_len = (((dur * self.sample_rate as f32 + chunk - 1.0) / chunk) as usize).max(1);
+        Ok(Some(Prepared {
+            text_ids,
+            text_mask,
+            dur,
+            latent_len,
+        }))
+    }
+
+    /// Standard-normal starting latent, `[latent_channels, latent_len]` row-major.
+    pub fn noise(&self, latent_len: usize) -> Vec<f32> {
+        let mut rng = rand::rng();
+        (0..self.latent_channels() * latent_len)
+            .map(|_| rng.sample(StandardNormal))
+            .collect()
+    }
+
+    /// The vocoder output trimmed to `dur` seconds and clamped to [-1, 1].
+    pub fn finish(&self, wav: impl Iterator<Item = f32>, dur: f32) -> Vec<f32> {
+        let len = (dur * self.sample_rate as f32) as usize;
+        wav.take(len).map(|s| s.clamp(-1.0, 1.0)).collect()
+    }
+}
+
+impl Prepared {
+    /// Runs the text encoder: `[1, C, T]` text embedding.
+    pub fn text_emb(
+        &self,
+        text_enc: &mut Session,
+        style: &Style,
+    ) -> Result<ArrayD<f32>, SynthError> {
+        first_f32(&text_enc.run(ort::inputs! {
+            "text_ids" => TensorRef::from_array_view(&self.text_ids)?,
+            "style_ttl" => TensorRef::from_array_view(&style.ttl)?,
+            "text_mask" => TensorRef::from_array_view(&self.text_mask)?,
+        })?)
+    }
+}
+
+impl OnnxBackend {
+    pub fn load(models_dir: &Path, intra_threads: usize) -> anyhow::Result<Self> {
+        let info = ModelInfo::load(models_dir)?;
+        let onnx = models_dir.join("onnx");
         let env = ort_env()?;
         let session = |name: &str| -> anyhow::Result<Session> {
             Session::builder(env)?
@@ -112,18 +224,14 @@ impl OnnxBackend {
             text_enc: session("text_encoder.onnx")?,
             vector_est: session("vector_estimator.onnx")?,
             vocoder: session("vocoder.onnx")?,
-            indexer,
-            sample_rate: get("ae", "sample_rate")? as u32,
-            base_chunk_size: get("ae", "base_chunk_size")?,
-            chunk_compress_factor: get("ttl", "chunk_compress_factor")?,
-            latent_dim: get("ttl", "latent_dim")?,
+            info,
         })
     }
 }
 
 impl SynthBackend for OnnxBackend {
     fn sample_rate(&self) -> u32 {
-        self.sample_rate
+        self.info.sample_rate
     }
 
     fn synth(
@@ -135,54 +243,22 @@ impl SynthBackend for OnnxBackend {
         speed: f32,
         cancel: &CancellationToken,
     ) -> Result<Vec<f32>, SynthError> {
-        if !is_supported_lang(lang) {
-            return Err(SynthError::InvalidInput(format!(
-                "unsupported language '{lang}'"
-            )));
-        }
-        if !(speed.is_finite() && speed > 0.0) {
-            return Err(SynthError::InvalidInput(format!("invalid speed {speed}")));
-        }
-        let Some(ids) = encode(text, lang, &self.indexer) else {
-            return Ok(vec![0.0; self.sample_rate as usize / 10]);
+        let stage_t0 = Instant::now();
+        let Some(p) = self.info.prepare(&mut self.dp, text, lang, style, speed)? else {
+            return Ok(self.info.silence());
         };
-        let t = ids.len();
-        let text_ids =
-            Array2::from_shape_vec((1, t), ids).map_err(|e| SynthError::Backend(e.to_string()))?;
-        let text_mask = Array3::<f32>::ones((1, 1, t));
-
-        let stage_t0 = Instant::now();
-        let dur = first_f32(&self.dp.run(ort::inputs! {
-            "text_ids" => TensorRef::from_array_view(&text_ids)?,
-            "style_dp" => TensorRef::from_array_view(&style.dp)?,
-            "text_mask" => TensorRef::from_array_view(&text_mask)?,
-        })?)?;
         let dp_time = stage_t0.elapsed();
-        // Capped: a hostile imported voice (`style_dp`) could ask for an absurd length, and the
-        // noise buffer below would abort the process. 1000 chars at 0.7x is well under 300 s.
-        let dur = (dur.iter().next().copied().unwrap_or(0.0) / speed).min(300.0);
 
         let stage_t0 = Instant::now();
-        let text_emb = first_f32(&self.text_enc.run(ort::inputs! {
-            "text_ids" => TensorRef::from_array_view(&text_ids)?,
-            "style_ttl" => TensorRef::from_array_view(&style.ttl)?,
-            "text_mask" => TensorRef::from_array_view(&text_mask)?,
-        })?)?;
+        let text_emb = p.text_emb(&mut self.text_enc, style)?;
         let text_enc_time = stage_t0.elapsed();
 
-        // B=1: latent_mask is all ones over latent_len (see `sample_noisy_latent`).
-        let sr = self.sample_rate as f32;
-        let chunk = (self.base_chunk_size * self.chunk_compress_factor) as f32;
-        let latent_len = (((dur * sr + chunk - 1.0) / chunk) as usize).max(1);
-        let latent_ch = self.latent_dim * self.chunk_compress_factor;
-        let mut rng = rand::rng();
-        let noise: Vec<f32> = (0..latent_ch * latent_len)
-            .map(|_| rng.sample(StandardNormal))
-            .collect();
-        let mut xt: ArrayD<f32> = Array3::from_shape_vec((1, latent_ch, latent_len), noise)
-            .map_err(|e| SynthError::Backend(e.to_string()))?
-            .into_dyn();
-        let latent_mask = Array3::<f32>::ones((1, 1, latent_len));
+        let latent_ch = self.info.latent_channels();
+        let mut xt: ArrayD<f32> =
+            Array3::from_shape_vec((1, latent_ch, p.latent_len), self.info.noise(p.latent_len))
+                .map_err(|e| SynthError::Backend(e.to_string()))?
+                .into_dyn();
+        let latent_mask = Array3::<f32>::ones((1, 1, p.latent_len));
         let total_step = Array1::from_elem(1, steps as f32);
 
         let stage_t0 = Instant::now();
@@ -195,7 +271,7 @@ impl SynthBackend for OnnxBackend {
                 "noisy_latent" => TensorRef::from_array_view(&xt)?,
                 "text_emb" => TensorRef::from_array_view(&text_emb)?,
                 "style_ttl" => TensorRef::from_array_view(&style.ttl)?,
-                "text_mask" => TensorRef::from_array_view(&text_mask)?,
+                "text_mask" => TensorRef::from_array_view(&p.text_mask)?,
                 "latent_mask" => TensorRef::from_array_view(&latent_mask)?,
                 "current_step" => TensorRef::from_array_view(&current_step)?,
                 "total_step" => TensorRef::from_array_view(&total_step)?,
@@ -221,8 +297,7 @@ impl SynthBackend for OnnxBackend {
             vocoder_ms = vocoder_time.as_secs_f64() * 1000.0,
             "stage timing"
         );
-        let len = ((dur * sr) as usize).min(wav.len());
-        Ok(wav.iter().take(len).map(|s| s.clamp(-1.0, 1.0)).collect())
+        Ok(self.info.finish(wav.iter().copied(), p.dur))
     }
 }
 

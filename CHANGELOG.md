@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - 2026-12-06
+
+### Added
+
+- For projects that embed the crate: `engine::ModelInfo` and `engine::Prepared` hold the steps around the diffusion loop (input checks, duration, noise, trimming), so another backend uses the same math as the built-in one.
+
 ## [1.3.0] - 2026-12-06
 
 ### Added
@@ -52,6 +58,7 @@ First release.
 - The app never runs as root: it runs as `PUID:PGID` (default 1000:1000). It answers only to IP addresses and local names unless `ALLOWED_HOSTS` adds more, and other websites can only synthesize speech through it.
 - The API reference at `/docs.html`, generated from the code.
 
+[1.4.0]: https://github.com/gatisr/tonic-studio/releases/tag/v1.4.0
 [1.3.0]: https://github.com/gatisr/tonic-studio/releases/tag/v1.3.0
 [1.2.0]: https://github.com/gatisr/tonic-studio/releases/tag/v1.2.0
 [1.1.0]: https://github.com/gatisr/tonic-studio/releases/tag/v1.1.0
