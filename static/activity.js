@@ -1,10 +1,11 @@
-import { $, api, esc, fmtDur, fmtMs, fmtSpeed, setStatus } from './core.js';
+import { $, api, unexpected, known, esc, patch, fmtDur, fmtMs, fmtSpeed, setStatus, bgSay, bgClearAll } from './core.js';
 import { jobs } from './jobs.js';
 import { view } from './router.js';
+import { engineLabel } from './engine.js';
 
 // ---------- activity log ----------
 const actView = $('[data-view="activity"]'), actList = $('#activity-list');
-const activity = { entries: [], capacity: 0, top: 0, open: new Set(), live: true, show: 'all', timer: null, busy: false, failed: false, status: '' };
+const activity = { entries: [], capacity: 0, top: 0, open: new Set(), live: true, show: 'all', timer: null, busy: false, failed: false, status: '', loaded: false };
 const clientName = (ua) => (!ua ? 'Unknown' : ua.includes('HomeAssistant') ? 'Home Assistant' : ua.includes('Mozilla') ? 'Browser' : ua.split(/[/\s]/)[0] || 'Unknown');
 const docName = (id) => { const t = jobs.get(id)?.title; return t ? `“${t}”` : 'a document'; };
 // What each logged call did, in words. Keep in sync with the routes in src/api/mod.rs (chunk idx is 0-based).
@@ -14,6 +15,7 @@ const ACT_ROUTES = [
   ['POST', /^\/v1\/tts\/batch$/, () => 'Synthesized a batch'],
   ['GET', /^\/v1\/styles$/, () => 'Listed voices'],
   ['POST', /^\/v1\/styles\/import$/, () => 'Imported a voice'],
+  ['POST', /^\/v1\/styles\/mix$/, () => 'Mixed a voice'],
   ['DELETE', /^\/api\/voices\/([^/]+)$/, (n) => `Deleted voice “${n}”`],
   ['POST', /^\/api\/preview$/, () => 'Previewed a voice'],
   ['POST', /^\/api\/parse$/, () => 'Read an uploaded file'],
@@ -27,6 +29,13 @@ const ACT_ROUTES = [
   ['PATCH', /^\/api\/jobs\/([^/]+)\/chunks\/(\d+)$/, (id, i) => `Edited chunk ${+i + 1} of ${docName(id)}`],
   ['POST', /^\/api\/jobs\/([^/]+)\/chunks\/(\d+)\/skip$/, (id, i) => `Skipped chunk ${+i + 1} of ${docName(id)}`],
   ['DELETE', /^\/api\/files\/([^/]+)$/, (n) => `Deleted file ${n}`],
+  ['PATCH', /^\/api\/models\/([^/]+)$/, (n) => `Changed settings of the ${engineLabel(n)} engine`],
+  ['DELETE', /^\/api\/models\/([^/]+)\/files$/, (n) => `Removed the downloaded files of the ${engineLabel(n)} engine`],
+  ['POST', /^\/api\/models\/([^/]+)\/(load|unload)$/, (n, a) => `${a === 'load' ? 'Loaded' : 'Unloaded'} the ${engineLabel(n)} engine`],
+  ['POST', /^\/api\/voices$/, () => 'Cloned a voice'],
+  ['PATCH', /^\/api\/voices\/([^/]+)$/, (n) => `Edited voice “${n}”`],
+  ['PUT', /^\/api\/voices\/([^/]+)\/audio$/, (n) => `Replaced the audio of voice “${n}”`],
+  ['POST', /^\/api\/transcribe$/, () => 'Recognized speech'],
   ['PATCH', /^\/api\/settings$/, () => 'Changed settings'],
   ['PUT', /^\/api\/normalizers$/, () => 'Saved text rules'],
   ['DELETE', /^\/api\/normalizers$/, () => 'Reset text rules to built-in'],
@@ -35,7 +44,7 @@ const ACT_ROUTES = [
 const STATUS_TEXT = { 200: 'OK', 201: 'Created', 202: 'Accepted', 204: 'No content', 400: 'Bad request', 404: 'Not found', 405: 'Method not allowed',
   409: 'Conflict', 413: 'Too large', 415: 'Unsupported media type', 416: 'Range not satisfiable', 422: 'Invalid request', 429: 'Too many requests',
   500: 'Server error', 503: 'Unavailable', 504: 'Timed out' };
-const decode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+const decode = (s) => { try { return decodeURIComponent(s); } catch (e) { unexpected(known(e)); return s; } }; // a malformed escape in a logged path: show it as is
 function describe(e) {
   for (const [m, re, label] of ACT_ROUTES) {
     const hit = e.method === m && e.path.match(re);
@@ -63,7 +72,7 @@ function actRow(e, now, isNew) {
   const speed = e.audio_ms ? fmtSpeed(e.audio_ms, e.duration_ms) : '';
   const d = new Date(e.ts_ms), err = e.status >= 400, text = STATUS_TEXT[e.status] || '';
   return `<details class="act${err ? ' err' : ''}${isNew ? ' new' : ''}" data-id="${e.id}"${activity.open.has(e.id) ? ' open' : ''}>
-    <summary>
+    <summary data-key="summary">
       <span class="act-main"><span class="act-what">${esc(describe(e))}</span>
         <span class="act-path">${esc(e.method)} ${esc(e.path)}</span>${e.error ? `<span class="act-err">${esc(e.error)}</span>` : ''}</span>
       <span class="act-status s${Math.floor(e.status / 100)}" title="${esc(text)}"><span aria-hidden="true">${err ? '✕' : '✓'}</span> ${e.status}</span>
@@ -106,10 +115,10 @@ function renderActivity(fresh = null) {
   const filtered = q || src || activity.show !== 'all';
   const focusId = document.activeElement?.closest?.('.act')?.dataset.id;
   const before = actList.offsetHeight, scrolledPast = actList.getBoundingClientRect().top < 0;
-  actList.innerHTML = html || (filtered
+  patch(actList, html || (filtered
     ? '<div class="act-empty"><strong>No matching calls</strong>Try another search or filter.<br><button type="button" class="btn tiny" data-act-clear>Clear filters</button></div>'
     : `<div class="act-empty"><strong>No API calls yet</strong>Calls from Home Assistant, scripts and this page show up here as they happen —
-        for example <code>POST ${esc(new URL('v1/tts', location.href).href)}</code>.</div>`);
+        for example <code>POST ${esc(new URL('v1/tts', location.href).href)}</code>.</div>`));
   // New rows land on top: keep what the reader is looking at in place.
   if (fresh?.size && scrolledPast) scrollBy(0, actList.offsetHeight - before);
   if (focusId) $(`.act[data-id="${focusId}"] > summary`, actList)?.focus();
@@ -122,18 +131,20 @@ async function loadActivity() {
   try {
     const { entries = [], capacity = 0 } = await api('api/logs');
     const top = entries[0]?.id || 0, wasFailed = activity.failed;
-    const changed = top !== activity.top || entries.length !== activity.entries.length || wasFailed;
+    const changed = top !== activity.top || entries.length !== activity.entries.length || wasFailed || !activity.loaded; // the first answer replaces "Loading…" even when the log is empty
     // Highlight what arrived since the last look (none on the very first load).
     const fresh = new Set(activity.top ? entries.filter((e) => e.id > activity.top).map((e) => e.id) : []);
-    Object.assign(activity, { entries, capacity, top, failed: false });
+    Object.assign(activity, { entries, capacity, top, failed: false, loaded: true });
     if (wasFailed) activity.status = '';
+    bgClearAll($('#activity-status'));
     if (changed) renderActivity(fresh);
     else for (const t of actList.querySelectorAll('time[data-ts]')) t.textContent = ago(+t.dataset.ts, Date.now());
   } catch (err) {
+    unexpected(err);
     activity.failed = true;
     activity.status = '';
-    setStatus($('#activity-status'), `Couldn't refresh: ${err.message.replace(/\.$/, '')}.${activity.live ? ' Retrying…' : ''}`, 'error');
-    if (!activity.entries.length) actList.innerHTML = '<div class="act-empty">Nothing loaded yet.</div>';
+    bgSay($('#activity-status'), 'activity', `Couldn't refresh: ${err.message.replace(/\.$/, '')}.${activity.live ? ' Retrying…' : ''}`, 'error');
+    if (!activity.loaded) patch(actList, '<div class="act-empty">Nothing loaded yet.</div>');
   } finally { activity.busy = false; }
 }
 function scheduleActivity() {
@@ -143,7 +154,7 @@ function scheduleActivity() {
 }
 
 export function openActivity() {
-  if (!activity.entries.length) actList.innerHTML = '<div class="act-empty">Loading…</div>';
+  if (!activity.loaded) patch(actList, '<div class="act-empty">Loading…</div>'); // state, not count: an empty log that was loaded is not "Loading" again
   loadActivity().then(scheduleActivity);
 }
 export function closeActivity() { clearTimeout(activity.timer); activity.timer = null; }

@@ -1,0 +1,59 @@
+/* Engine-driven UI: status bar, "why is this disabled" notes, voice cloning, settings. */
+.statusbar {
+  display: flex; flex-wrap: wrap; gap: .25rem 1rem; align-items: center; justify-content: space-between;
+  padding: .3rem max(1rem, calc((100% - 980px) / 2 + 1rem)); font-size: .8rem;
+  background: var(--surface-2); border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums;
+}
+.sb-items { display: flex; flex-wrap: wrap; gap: .1rem 1rem; }
+.sb-item b { font-weight: 600; }
+.sb-error { color: var(--err); }
+
+.why { display: flex; gap: .3rem; align-items: baseline; }
+.why a { color: var(--accent); }
+.info {
+  display: inline-block; cursor: help; color: var(--accent); font-style: normal; line-height: 1;
+  border-radius: 50%;
+}
+.field > .why { margin-top: .35rem; }
+input:disabled, select:disabled, textarea:disabled { opacity: .55; }
+
+.lang-q { margin-bottom: .35rem; }
+.row > .lang-q { margin-bottom: 0; flex: 0 1 8rem; min-width: 0; }
+.clone-fields { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; gap: .75rem; }
+.clone-fields:disabled { opacity: .6; }
+.clone-wave { width: 100%; height: 120px; background: var(--surface-2); border-radius: 8px; cursor: crosshair; touch-action: none; }
+.clone-rec { align-items: center; }
+.clone-rec meter { flex: 1; height: 1rem; min-width: 4rem; }
+.clone-rec output { font-variant-numeric: tabular-nums; min-width: 3rem; }
+.clone-trim { align-items: center; flex-wrap: wrap; }
+.clone-trim input { flex: 0 0 6rem; }
+.clone-trim label { font-weight: 400; margin: 0; }
+.clone-edit { flex-basis: 100%; display: grid; gap: .6rem; padding: .6rem 0; }
+#cv-recognize { margin-top: .4rem; }
+#cv-recognize-why { margin-top: .4rem; }
+
+.settings { display: grid; gap: .75rem; }
+.settings h3 { margin-top: .5rem; }
+
+/* Visible preview players (documents form, voices page). */
+.preview-audio { display: block; width: 100%; height: 40px; margin-top: 0.5rem; }
+.preview-audio[hidden] { display: none; }
+
+.sb-engine { display: inline-flex; flex-wrap: wrap; gap: .1rem 1rem; align-items: center; }
+.set-engine { border: 1px solid var(--border); border-radius: 8px; margin: 0 0 .75rem; padding: .5rem .75rem; display: grid; gap: .5rem; }
+.set-engine legend { font-weight: 600; padding: 0 .3rem; }
+
+.sb-more { display: inline-block; } /* not flex: a closed <details> would show its content in older Safari */
+.sb-more > .sb-item { margin-right: 1rem; }
+.sb-more > summary { cursor: pointer; color: var(--muted); }
+@media (min-width: 600px) { .sb-more > summary { display: none; } }
+.norm-apply { align-items: center; flex-wrap: wrap; gap: .4rem 1rem; margin: .4rem 0; }
+.norm-apply .status { margin: 0; }
+.set-state { font-weight: 400; color: var(--muted); font-size: .8rem; }
+.set-engine .field[hidden], .set-engine .grid[hidden] { display: none; }
+.engine-list { margin: .3rem 0 .6rem; padding-left: 1.2rem; }
+.set-engine label input[type="number"] { width: 5rem; display: inline-block; }
+.settings summary { cursor: pointer; }
+.settings summary h3 { display: inline; margin: 0; }
+[aria-busy="true"] { opacity: .6; } /* a locked form (core.js locked()) */
+#norm-apply-status { font-size: .85rem; }

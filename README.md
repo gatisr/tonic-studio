@@ -74,6 +74,22 @@ There is no login. Keep it on your local network and do not expose port 7788 to 
 
 Other websites cannot use the Studio through your browser: requests from other sites or other ports can only synthesize speech. The server also only answers to IP addresses and local names (`localhost`, any single-word name like `nas`, `*.local`, `*.lan`, `*.home.arpa`, `*.internal`, `*.localhost`), which blocks DNS-rebinding attacks. If you reach it through any other name, for example `tts.example.com` behind a reverse proxy, add that bare name to `ALLOWED_HOSTS` (`ALLOWED_HOSTS: tts.example.com`; `*` turns the check off) and restart; otherwise the browser shows a 403 page naming the host. A reverse proxy must pass the original `Host` header through (Traefik and Caddy do; in nginx add `proxy_set_header Host $host;`), or the Studio can't save anything. Under a sub-path, strip the prefix and open the address with a trailing slash (`https://example.com/tts/`, not `/tts`), or the page loads without styles.
 
+## Engines and voice cloning
+
+The server can run several speech engines. `/api/engines` lists them, `/api/models` sets each engine's model mode (`pinned`, `idle` or `on_demand`), and `/api/stats` reports the CPU and RAM of each engine's worker.
+
+The per-engine CPU/RAM bar and the Whisper settings are always shown in the Studio. Voice cloning needs a cloning engine, for example [Tonic Metal](https://github.com/gatisr/tonic-metal) on a Mac.
+
+- **Three voice kinds:** `/api/engines` gives each engine a `voice_kind`: `styles` (Supertonic styles), `cloned` (cloned voices) or `builtin` (fixed voices, such as VoXtream's). The Voices page groups voices by engine and kind.
+- **Several cloning engines:** more than one engine can clone (`cloning` in `/api/engines`). `POST /api/voices` takes an optional `engine` field (default: the first cloning engine) and every voice carries its `engine`. A voice belongs to the engine that made it: its files are in `DATA_DIR/voices/` (OmniVoice-style engines, as before) or `DATA_DIR/voices-<engine>/`.
+- **What an engine needs for cloning:** `clone_needs_text` says whether the transcript of the recording (`ref_text`) is required, and `clone_secs` (`{min, max}`) the length of the recording in seconds: a shorter one is rejected with 400, of a longer one only the first `max` seconds are used. The upload itself must always be 2–30 s.
+- **Style mixer:** combine 2–4 Supertonic styles with weights into a new style, in the Voices page or with `POST /v1/styles/mix` (`{name, parts:[{style, weight}], overwrite}`).
+- **Turning engines on and off:** `PATCH /api/models/{engine}` with `{"enabled": true|false}`; a turned-off engine loads and downloads nothing and its voices are hidden (400 `engine_disabled`). `DELETE /api/models/{engine}/files` also removes its downloaded files for engines that offer it; cloned voices stay. The last engine that is on cannot be turned off.
+- **Text rules per engine:** `text_rules` in `/api/models` switches them off for an engine that allows it. Supertonic can run without them, but then it reads numbers and abbreviations poorly.
+
+> [!NOTE]
+> Tonic Studio alone (Docker or native) runs only Supertonic; `serve` and the `/v1` API are unchanged apart from the retry behaviour after a failed model load, three additions (the `engine` and `label` fields of `/v1/styles` and `POST /v1/styles/mix`) and two settings that keep the old behaviour until you change them (the Default voice and the text rules switch; see the changelog). The Studio shows one line for each cloning engine that is not installed.
+
 ## More options
 
 <details>
@@ -84,9 +100,9 @@ All are optional. Invalid or out-of-range values fall back to the default, with 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PUID` / `PGID` | `1000` | User and group the app runs as (never root); on start the `/models`, `/data` and `/output` folders are handed to them. Must be non-zero numbers, otherwise the container refuses to start. Ignored when the container is started as a non-root `user:` |
-| `DEFAULT_LANG` | `en` | Default language in the Studio and for `/v1/audio/speech` |
-| `DEFAULT_VOICE` | `M3` | Default voice in the Studio and for `/v1/audio/speech`: `M1`–`M5`, `F1`–`F5` or a custom voice (case-sensitive) |
-| `DEFAULT_STEPS` | `8` | Default quality steps in the Studio (1–50; more is slower) |
+| `DEFAULT_LANG` | `en` | Default language in the Studio and for `/v1/audio/speech`. The Studio setting "Default language" (`default_lang` in `/api/settings`) overrides it in the Studio only; `/v1/audio/speech` always uses `DEFAULT_LANG` |
+| `DEFAULT_VOICE` | `M3` | Default voice in the Studio and for `/v1/audio/speech`: `M1`–`M5`, `F1`–`F5` or a custom voice (case-sensitive). The Studio setting "Default voice" (`default_voice` in `/api/settings`) overrides it, also for `/v1` requests without `voice` |
+| `DEFAULT_STEPS` | `8` | Default quality steps in the Studio for the default engine (1–50; more is slower) |
 | `DEFAULT_SPEED` | `1.0` | Default speaking speed in the Studio (0.7–2.0) |
 | `DEFAULT_THROTTLE_MS` | `1500` | Default pause between document parts, in ms (0–60000); see CPU load below |
 | `ORT_THREADS` | `4` (fewer on smaller CPUs) | CPU threads per speech request; `0` = one per physical core. More than about 4 barely helps |
@@ -178,6 +194,8 @@ cargo run --release   # models, data and output go to ./models, ./data, ./output
 It listens on `127.0.0.1` only; set `HOST=0.0.0.0` to let Home Assistant or other machines in.
 
 The web UI is plain HTML/CSS/JS in `static/`, embedded into the binary at build time (no build step). Build the image locally with `docker build -t tonic-studio:dev .`
+
+Browser tests for the UI (Playwright, mock backend, no model needed): `cd e2e && npm install && npx playwright install chromium && npm test`. They start `cargo run --example mock_server` themselves.
 
 </details>
 

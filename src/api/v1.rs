@@ -1,24 +1,19 @@
 //! Drop-in `supertonic serve` v1.3.1 + OpenAI speech API.
-use std::path::PathBuf;
-
 use axum::Json;
-use axum::body::Bytes;
-use axum::extract::{FromRequest, RawQuery, Request, State};
+use axum::extract::State;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 
-use super::error::{ApiError, BadRequest, PayloadTooLarge, ServerError, Unavailable};
-use super::{AppState, Binary, is_multipart, read_form};
-use crate::chunker::{default_max_len, split_for_tts};
-use crate::config::{CHUNK_LEN_RANGE, SPEED_RANGE};
-use crate::preprocess::is_supported_lang;
+use super::error::{ApiError, BadRequest, ServerError, Unavailable};
+use super::v1_limits;
+use super::{AppState, Binary};
+use crate::chunker::split_for_tts;
+use crate::config::SPEED_RANGE;
 use crate::scheduler::{EngineStatus, Priority, SynthJob};
-use crate::styles::StyleKind;
 use crate::{audio, engine::SynthError};
 
 pub const TAG: &str = "Supertonic v1 (drop-in)";
@@ -42,7 +37,8 @@ pub struct TtsRequest {
         example = "Water leak detected in the kitchen."
     )]
     pub text: String,
-    /// Style name from `GET /v1/styles`.
+    /// Style name from `GET /v1/styles`. Default: the server's default voice (`M1` for Supertonic
+    /// alone); the default language, steps and speed likewise depend on the voice's engine.
     #[schema(default = "M1")]
     pub voice: Option<String>,
     /// Language code (`GET /api/config` lists them); `na` = language-neutral.
@@ -91,7 +87,7 @@ pub async fn synthesize(
     prio: Priority,
     r: TtsRequest,
 ) -> Result<Synthesized, ApiError> {
-    let (job, format) = prepare(r)?;
+    let (job, format) = prepare(st, st.with_default_voice(r))?;
     check_silence([&job])?;
     run(st, prio, job, format).await
 }
@@ -112,8 +108,9 @@ fn check_silence<'a>(jobs: impl IntoIterator<Item = &'a SynthJob>) -> Result<(),
     Ok(())
 }
 
-/// Validate and chunk a request into a scheduler job and its output format.
-fn prepare(r: TtsRequest) -> Result<(SynthJob, &'static str), ApiError> {
+/// Validate and chunk a request into a scheduler job and its output format; the voice's engine
+/// sets language, steps and chunk length.
+fn prepare(st: &AppState, r: TtsRequest) -> Result<(SynthJob, &'static str), ApiError> {
     let text = r.text.trim();
     if text.is_empty() {
         return Err(ApiError::bad_request("text must not be empty"));
@@ -121,16 +118,16 @@ fn prepare(r: TtsRequest) -> Result<(SynthJob, &'static str), ApiError> {
     if text.chars().count() > MAX_TEXT_CHARS {
         return Err(too_long());
     }
-    let lang = r.lang.unwrap_or_else(|| "na".into());
-    if !is_supported_lang(&lang) {
-        return Err(ApiError::bad_request(format!("unsupported lang '{lang}'")));
+    let voice = r.voice.unwrap_or_else(|| "M1".into());
+    let spec = st.engines.of(&voice).spec();
+    if !st.engines.is_enabled(spec.name) {
+        return Err(ApiError::engine_disabled(spec.display));
     }
-    let steps = r.steps.unwrap_or(10);
+    let lang = r.lang.unwrap_or_else(|| v1_limits::default_lang(st, spec));
+    v1_limits::check_lang(st, spec, &voice, &lang)?;
+    let steps = v1_limits::steps(spec, r.steps)?;
     let speed = r.speed.unwrap_or(1.0);
     let silence_s = r.silence_duration.unwrap_or(0.3);
-    if !(1..=100).contains(&steps) {
-        return Err(ApiError::bad_request("steps must be between 1 and 100"));
-    }
     if !SPEED_RANGE.contains(&speed) {
         return Err(ApiError::bad_request(format!(
             "speed must be between {} and {}",
@@ -143,27 +140,12 @@ fn prepare(r: TtsRequest) -> Result<(SynthJob, &'static str), ApiError> {
             "silence_duration must be between 0 and 10 seconds",
         ));
     }
-    let format = match r.response_format.as_deref().unwrap_or("wav") {
-        f if f.eq_ignore_ascii_case("wav") => "wav",
-        f if f.eq_ignore_ascii_case("mp3") => "mp3",
-        f => {
-            return Err(ApiError::bad_request(format!(
-                "unsupported response_format '{f}' (use wav or mp3)"
-            )));
-        }
-    };
-    let max_len = r.max_chunk_length.unwrap_or_else(|| default_max_len(&lang));
-    if !CHUNK_LEN_RANGE.contains(&max_len) {
-        return Err(ApiError::bad_request(format!(
-            "max_chunk_length must be between {} and {}",
-            CHUNK_LEN_RANGE.start(),
-            CHUNK_LEN_RANGE.end()
-        )));
-    }
+    let format = v1_limits::response_format(r.response_format.as_deref())?;
+    let max_len = v1_limits::max_chunk_len(spec, &lang, r.max_chunk_length)?;
     let job = SynthJob {
         chunks: split_for_tts(text, &lang, max_len),
         lang,
-        voice: r.voice.unwrap_or_else(|| "M1".into()),
+        voice,
         steps,
         speed,
         silence_s,
@@ -178,22 +160,23 @@ async fn run(
     job: SynthJob,
     format: &'static str,
 ) -> Result<Synthesized, ApiError> {
+    let sched = st.engines.of(&job.voice);
     // "API first" switched off in the Studio: wait for the document converting now, not for
     // the next ones (the worker claims those at once). A client disconnecting ends the wait.
     if prio == Priority::Realtime && !st.jobs.api_priority() {
-        let converting = st.jobs.converting();
+        let converting = v1_limits::converting_on(st, sched);
         // Not while the engine is down: the scheduler answers that at once (the document can't end).
         while converting.is_some()
-            && st.jobs.converting() == converting
-            && st.scheduler.status() == EngineStatus::Ready
+            && v1_limits::converting_on(st, sched) == converting
+            && sched.status() == EngineStatus::Ready
         {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     }
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
-    let samples = st.scheduler.synth(prio, job, cancel).await?;
-    let sample_rate = st.scheduler.sample_rate();
+    let samples = sched.synth(prio, job, cancel).await?;
+    let sample_rate = sched.sample_rate();
     let duration_s = samples.len() as f64 / f64::from(sample_rate);
     let bytes = if format == "mp3" {
         tokio::task::spawn_blocking(move || audio::mp3_bytes(&samples, sample_rate, 128))
@@ -213,7 +196,7 @@ async fn run(
 
 /// Wire name of the engine state: `loading`, `ok` or `error`.
 pub(crate) fn engine_status(st: &AppState) -> &'static str {
-    match st.scheduler.status() {
+    match st.engines.primary().status() {
         EngineStatus::Loading => "loading",
         EngineStatus::Ready => "ok",
         EngineStatus::Failed(_) => "error",
@@ -242,138 +225,20 @@ pub struct Health {
 /// are ready, `ok` when ready, and `error` if loading failed.
 #[utoipa::path(get, path = "/v1/health", tag = TAG, responses((status = 200, body = Health)))]
 pub async fn health(State(st): State<AppState>) -> Json<Health> {
+    let e = st.engines.primary();
     Json(Health {
         status: engine_status(&st),
-        model: "supertonic-3",
-        sample_rate: st.scheduler.sample_rate(),
+        model: super::v1_limits::health_model(e.spec()),
+        sample_rate: e.sample_rate(),
         version: env!("CARGO_PKG_VERSION"),
-        voices_loaded: st.styles.len(),
+        voices_loaded: e.voices().list().len(),
     })
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct StyleInfo {
-    #[schema(example = "F1")]
-    name: String,
-    kind: StyleKind,
-    /// File of a custom style; `null` for built-ins.
-    #[schema(value_type = Option<String>)]
-    path: Option<PathBuf>,
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct StyleList {
-    styles: Vec<StyleInfo>,
-}
-
-/// List voice styles
-///
-/// Built-in voices (`M1`..`M5`, `F1`..`F5`) and imported custom styles. Any `name` can be used
-/// as `voice`.
-#[utoipa::path(get, path = "/v1/styles", tag = TAG, responses((status = 200, body = StyleList)))]
-pub async fn styles(State(st): State<AppState>) -> Json<StyleList> {
-    let styles = st.styles.list().into_iter();
-    let styles = styles.map(|(name, kind, path)| StyleInfo { name, kind, path });
-    Json(StyleList {
-        styles: styles.collect(),
-    })
-}
-
-/// Style JSON as exported by Supertonic (`style_ttl` + `style_dp` tensors).
-#[derive(ToSchema)]
-#[allow(dead_code)] // documents the body; the handler validates it as raw JSON
-pub struct StyleImport {
-    /// 1-64 characters of `A-Z a-z 0-9 _ -`; must not be a built-in name.
-    #[schema(pattern = "^[A-Za-z0-9_-]{1,64}$", example = "MyVoice")]
-    name: String,
-    /// `{"dims": [1, n, m], "data": [...]}`: nested (or flat) number arrays matching `dims`.
-    style_ttl: Value,
-    /// Same shape as `style_ttl`.
-    style_dp: Value,
-}
-
-#[derive(ToSchema)]
-#[allow(dead_code)]
-pub struct StyleImportForm {
-    /// Style JSON file (`style_ttl` + `style_dp`).
-    #[schema(value_type = String, format = Binary)]
-    file: Vec<u8>,
-    /// Style name; default: the file name without extension.
-    name: Option<String>,
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct StyleImported {
-    #[schema(example = "MyVoice")]
-    name: String,
-    /// Path of the stored JSON file on the server.
-    #[schema(value_type = String, example = "/data/custom_styles/MyVoice.json")]
-    stored_at: PathBuf,
-}
-
-/// Import a custom voice style
-///
-/// Send the style as a JSON body (with `name`) or as a multipart `file` upload (name from the
-/// `name` field, else the file name without extension). The style is validated (tensor dims must
-/// match the built-in styles), stored under `DATA_DIR/custom_styles/` and hot-loaded. Built-in
-/// names can never be overwritten; existing custom names need `?overwrite=true`. Body limit: 10 MB.
-#[utoipa::path(post, path = "/v1/styles/import", tag = TAG,
-    params(("overwrite" = Option<bool>, Query,
-        description = "Replace an existing custom style with the same name (`true` or `1`).")),
-    request_body(content(
-        (StyleImport = "application/json"),
-        (StyleImportForm = "multipart/form-data"),
-    )),
-    responses(
-        (status = 200, description = "Stored and loaded.", body = StyleImported),
-        BadRequest, PayloadTooLarge, ServerError, Unavailable,
-    ),
-)]
-pub async fn import_style(
-    State(st): State<AppState>,
-    RawQuery(query): RawQuery,
-    req: Request,
-) -> Result<Json<StyleImported>, ApiError> {
-    let overwrite = query_flag(query.as_deref(), "overwrite");
-    let (name, style) = if is_multipart(&req) {
-        let mut form = read_form(req).await?;
-        let (file_name, bytes) = form
-            .file
-            .ok_or_else(|| ApiError::bad_request("missing 'file' field"))?;
-        let stem = std::path::Path::new(&file_name)
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned());
-        let name = form.fields.remove("name").filter(|n| !n.trim().is_empty());
-        (name.or(stem), parse_json(&bytes)?)
-    } else {
-        let bytes = Bytes::from_request(req, &())
-            .await
-            .map_err(|e| ApiError::rejection(e.status(), e.body_text()))?;
-        let v = parse_json(&bytes)?;
-        (v["name"].as_str().map(str::to_string), v)
-    };
-    let name = name.ok_or_else(|| ApiError::bad_request("missing style 'name'"))?;
-    let name = name.trim();
-    if overwrite {
-        st.jobs.ensure_voice_free(name)?;
-    }
-    let stored_at = st
-        .styles
-        .import(&st.config.custom_styles_dir(), name, &style, overwrite)?;
-    Ok(Json(StyleImported {
-        name: name.into(),
-        stored_at,
-    }))
 }
 
 fn too_long() -> ApiError {
     ApiError::bad_request(format!(
         "text is longer than {MAX_TEXT_CHARS} characters (use the Studio for long documents)"
     ))
-}
-
-fn parse_json(bytes: &[u8]) -> Result<Value, ApiError> {
-    serde_json::from_slice(bytes).map_err(|e| ApiError::bad_request(format!("invalid JSON: {e}")))
 }
 
 /// `true` if `key=true|1` appears in the raw query string.
@@ -417,7 +282,7 @@ pub struct SpeechRequest {
     input: String,
     /// Style name, or an OpenAI voice name (`alloy`, `ash`, `ballad`, `coral`, `echo`, `fable`,
     /// `onyx`, `nova`, `sage`, `shimmer`, `verse`) when no style with that name is loaded.
-    /// Defaults to the server's `DEFAULT_VOICE` (`M3` unless configured).
+    /// Defaults to the `default_voice` setting, else `DEFAULT_VOICE` (`M3` unless configured).
     voice: Option<String>,
     /// `mp3` or `wav`.
     #[schema(default = "mp3")]
@@ -429,29 +294,11 @@ pub struct SpeechRequest {
     lang: Option<String>,
 }
 
-/// OpenAI voice names, used only when no loaded style has that name.
-fn openai_alias(voice: &str) -> Option<&'static str> {
-    Some(match voice {
-        "alloy" => "M1",
-        "echo" => "M2",
-        "fable" => "M3",
-        "onyx" => "M4",
-        "nova" => "F1",
-        "shimmer" => "F2",
-        "ash" => "M5",
-        "verse" => "M2",
-        "ballad" => "F3",
-        "coral" => "F4",
-        "sage" => "F5",
-        _ => return None,
-    })
-}
-
 /// OpenAI-compatible speech
 ///
 /// OpenAI `POST /v1/audio/speech` shape. `response_format` defaults to `mp3` and only `mp3` /
-/// `wav` are supported. `voice` and `lang` default to the server's `DEFAULT_VOICE` and
-/// `DEFAULT_LANG`. Steps are always the `/v1/tts` default (10).
+/// `wav` are supported. `voice` and `lang` default to the `default_voice` setting (else
+/// `DEFAULT_VOICE`) and `DEFAULT_LANG`. Steps are the voice engine's default.
 ///
 /// **Voice aliases.** If `voice` is not a loaded style name, OpenAI voice names map to built-in
 /// voices: `alloy`→M1, `echo`→M2, `fable`→M3, `onyx`→M4, `ash`→M5, `verse`→M2, `nova`→F1,
@@ -466,11 +313,8 @@ pub async fn speech(
     Json(r): Json<SpeechRequest>,
 ) -> Result<Synthesized, ApiError> {
     let voice = match r.voice {
-        Some(v) => match openai_alias(&v) {
-            Some(a) if st.styles.get(&v).is_none() => a.to_string(),
-            _ => v,
-        },
-        None => st.config.default_voice.clone(),
+        Some(v) => super::v1_limits::resolve_voice(&st, v),
+        None => st.speech_voice(),
     };
     let req = TtsRequest {
         text: r.input,
@@ -540,7 +384,7 @@ pub async fn batch(
     let jobs = r
         .items
         .into_iter()
-        .map(prepare)
+        .map(|i| prepare(&st, st.with_default_voice(i)))
         .collect::<Result<Vec<_>, _>>()?;
     check_silence(jobs.iter().map(|(j, _)| j))?;
     let mut items = Vec::with_capacity(jobs.len());

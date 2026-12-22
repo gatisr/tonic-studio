@@ -1,0 +1,16 @@
+/* Voices page: one card per engine, forms in closed <details> inside it. */
+.vsec > header { display: flex; flex-wrap: wrap; gap: .3rem .8rem; align-items: baseline; margin-bottom: .6rem; }
+.vsec h3 { margin: 0; }
+.vsec h4 { margin: .9rem 0 .5rem; font-size: .95rem; }
+.vsec h4 .muted { font-weight: 400; font-size: .85rem; }
+.vsec-missing { margin: 0 0 1rem; padding: .6rem .9rem; border: 1px dashed var(--border); border-radius: 8px; }
+.vsec .voice-list li { display: inline-flex; gap: .4rem; align-items: center; }
+.vd { margin-top: .8rem; border-top: 1px solid var(--border); padding-top: .5rem; }
+.vd > summary { cursor: pointer; font-weight: 600; font-size: .9rem; padding: .3rem 0; }
+.vd[open] > summary { margin-bottom: .6rem; }
+#import-form, #mixer form { display: grid; gap: .5rem; justify-items: start; }
+#import-form .field, #mixer .field { width: min(100%, 26rem); }
+.mix-row { display: flex; flex-wrap: wrap; gap: .4rem .6rem; align-items: center; margin-bottom: .5rem; }
+.mix-row input[type="range"] { flex: 1 1 8rem; min-width: 6rem; }
+.mix-row label { font-size: .8rem; color: var(--muted); }
+.mix-row output { min-width: 3.2rem; text-align: right; font-variant-numeric: tabular-nums; }

@@ -155,23 +155,6 @@ pub async fn delete_file(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Delete an imported voice
-///
-/// Removes a custom style (file and memory). Built-in voices, and voices an unfinished document
-/// still reads with, cannot be deleted (400). Unknown name → 400 `unknown_voice`.
-#[utoipa::path(delete, path = "/api/voices/{name}", tag = TAG,
-    params(("name" = String, Path, description = "Custom style name.", example = "Mine")),
-    responses((status = 204, description = "Deleted."), BadRequest, ServerError),
-)]
-pub async fn delete_voice(
-    State(st): State<AppState>,
-    Path(name): Path<String>,
-) -> ApiResult<StatusCode> {
-    st.jobs.ensure_voice_free(&name)?;
-    st.styles.remove(&name)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 /// Download chapters as a ZIP
 ///
 /// One MP3 per chapter, cut from the merged output, streamed as a ZIP attachment

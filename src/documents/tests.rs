@@ -1,9 +1,11 @@
 use super::*;
 use crate::db::ChunkStatus;
+use crate::engine_spec::VoiceKind;
 use crate::input::Chapter;
 use crate::merge;
-use crate::mock::{MockBackend, mock_styles};
+use crate::mock::{MockBackend, mock_spec, mock_styles};
 use crate::scheduler::EngineStatus;
+use std::sync::atomic::Ordering;
 use tokio::time::sleep;
 
 type Log = Arc<Mutex<Vec<String>>>;
@@ -27,11 +29,15 @@ async fn setup(db: Db, step_ms: u64, keep: bool) -> (Arc<JobManager>, Log, TempD
     };
     let (backend, log) = MockBackend::new(Duration::from_millis(step_ms));
     let styles = mock_styles();
-    let scheduler = Scheduler::spawn(styles.clone(), move || Ok(Box::new(backend) as _));
+    let scheduler =
+        crate::mock::spawn_once(Arc::new(mock_spec(VoiceKind::Styles)), styles, move || {
+            Ok(Box::new(backend) as _)
+        });
     while scheduler.status() == EngineStatus::Loading {
         sleep(Duration::from_millis(2)).await;
     }
-    let mut m = JobManager::new(db, scheduler, styles, Arc::new(config));
+    let engines = crate::engines::Engines::new(vec![scheduler]).unwrap();
+    let mut m = JobManager::new(db, engines, Arc::new(config));
     Arc::get_mut(&mut m).unwrap().backoff = [Duration::from_millis(1); MAX_ATTEMPTS - 1];
     m.start().unwrap();
     (m, log, TempDir(dir))
@@ -319,7 +325,7 @@ async fn delete_removes_files_and_row() {
 #[tokio::test]
 async fn crash_recovery_pauses_running_job() {
     let db = Db::open_in_memory().unwrap();
-    let chunks = chunker::chunk_book(&book(&[SIX]), "en");
+    let chunks = crate::chunker::chunk_book(&book(&[SIX]), "en");
     let new = NewJob {
         title: "T".into(),
         author: None,
@@ -339,5 +345,40 @@ async fn crash_recovery_pauses_running_job() {
     assert_eq!(
         m.db.chunk(&id, 0).unwrap().unwrap().status,
         ChunkStatus::Pending
+    );
+}
+
+#[tokio::test]
+async fn on_demand_engine_loads_once_per_document() {
+    let dir = std::env::temp_dir().join(format!("sts-hold-{}", uuid::Uuid::new_v4()));
+    let config = Config {
+        data_dir: dir.join("data"),
+        output_dir: dir.join("output"),
+        auto_resume_jobs: false,
+        ..Config::from_env()
+    };
+    let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = loads.clone();
+    let load = Box::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(MockBackend::new(Duration::ZERO).0) as _)
+    });
+    let scheduler = crate::scheduler::Scheduler::spawn_with(
+        Arc::new(mock_spec(VoiceKind::Styles)),
+        mock_styles(),
+        crate::engine_spec::ModelMode::OnDemand,
+        Box::new(|_| Ok(())),
+        load,
+    );
+    let engines = crate::engines::Engines::new(vec![scheduler]).unwrap();
+    let m = JobManager::new(Db::open_in_memory().unwrap(), engines, Arc::new(config));
+    m.start().unwrap();
+    let _dir = TempDir(dir);
+    let id = m.create(book(&[SIX]), opts()).unwrap().id;
+    wait_for(&m, &id, |v| v.status == Completed).await;
+    assert_eq!(
+        loads.load(Ordering::SeqCst),
+        1,
+        "model reloaded between chunks"
     );
 }

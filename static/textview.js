@@ -1,4 +1,4 @@
-import { $, api, esc } from './core.js';
+import { $, api, unexpected, esc } from './core.js';
 import { chunkAudio, chunkData, jobUrl, jobs, textOpen } from './jobs.js';
 import { offsetMs, openPlayer, playChunk, player, setSub, startLive } from './player.js';
 
@@ -15,6 +15,7 @@ export async function refreshChunks(id) {
   chunkReq.set(id, true);
   try { chunkData.set(id, (await api(jobUrl({ id }, '/chunks'))).chunks || []); }
   catch (err) {
+    unexpected(err);
     if (player.live && player.jobId === id && player.waiting) { player.waiting = false; setSub(`Could not load the document parts: ${err.message}`); }
     const box = textOpen.has(id) && !chunkData.has(id) && $(`#job-${CSS.escape(id)} .text-view`);
     if (box) box.innerHTML = `<p class="status error small">Could not load the text: ${esc(err.message)}. Hide and show it again to retry.</p>`;
@@ -54,7 +55,7 @@ export function patchChunks(prev, j) {
 export function renderText(id) {
   const j = jobs.get(id), box = $(`#job-${CSS.escape(id)} .text-view`), chunks = chunkData.get(id);
   if (!j || !box || !chunks || !textOpen.has(id)) return;
-  const els = box.getElementsByClassName('chunk');
+  const els = box.getElementsByClassName('chunk'), at = box.contains(document.activeElement) ? document.activeElement.dataset.idx : null; // a rebuild must not drop a focused part
   if (els.length !== chunks.length) {
     const titles = new Map((j.chapters || []).map((c) => [c.chapter_idx, c.title]));
     let html = '', ch = null;
@@ -77,6 +78,7 @@ export function renderText(id) {
     if (el.textContent !== c.text) el.textContent = c.text;
   });
   if (!$('.chunk.done[tabindex="0"]', box)) { const r = $('.chunk.done.playing', box) || $('.chunk.done', box); if (r) r.tabIndex = 0; }
+  if (at != null && !box.contains(document.activeElement)) $(`.chunk[data-idx="${CSS.escape(at)}"]`, box)?.focus();
   if (box.dataset.playing !== String(playing)) {
     box.dataset.playing = playing;
     const p = $('.playing', box);

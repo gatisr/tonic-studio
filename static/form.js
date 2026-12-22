@@ -1,21 +1,26 @@
-import { $, api, esc, playOr, setStatus, store } from './core.js';
+import { $, api, locked, unexpected, playOr, remember, setOptions, setStatus, store } from './core.js';
 import { config, langName } from './status.js';
+import { applyEngine, defaultSteps, engine, engineLabel, engines, fillLangs, initLang, langCodes } from './engine.js';
+import { explain } from './why.js';
 import { upsert } from './jobs.js';
 import { view } from './router.js';
 import { audio } from './player.js';
+import { advSummary } from './form-hints.js';
 
 // ---------- new document form: settings, preview, source tabs, submit ----------
 export const THROTTLE_PRESETS = [['Turbo', 0], ['Balanced', 1500], ['Quiet', 4000]];
-let selectedFile = null;
+let selectedFile = null, creating = false; // creating: Create is in flight and will clear the form, so a drop is refused
 
-// Runs again once the server first answers: fields the user already changed keep their value.
+// The single init path (re-run when the server or the voice list first arrives): voice -> engine -> language, steps; touched fields stay.
 export function fillDefaults() {
-  const lang = $('#lang'), was = lang.value, touched = (s) => $(s).dataset.touched;
-  const langs = config.langs.length ? config.langs : [config.default_lang];
-  lang.innerHTML = langs.map((l) => `<option value="${esc(l)}"${l === config.default_lang ? ' selected' : ''}>${esc(langName(l))}</option>`).join('');
-  if (touched('#lang') && langs.includes(was)) lang.value = was; else restore(lang);
-  if (!touched('#steps')) { $('#steps').value = config.default_steps; restore($('#steps')); }
-  if (!touched('#speed')) { $('#speed').value = config.default_speed; restore($('#speed')); $('#speed').dispatchEvent(new Event('input')); }
+  const touched = (s) => $(s).dataset.touched, was = $('#lang').value;
+  if (!touched('#voice')) { const pick = [store.get('form:voice'), config.default_voice].find((x) => x && $(`#voice option[value="${CSS.escape(x)}"]`)); if (pick) $('#voice').value = pick; }
+  // Voice-dependent values (lang, steps, speed) were stored for the remembered voice: they apply only to that voice.
+  const remembered = store.get('form:voice'), mine = remembered === $('#voice').value;
+  applyEngine(null, true); initLang(touched('#lang') && was, mine);
+  if (!touched('#steps')) { $('#steps').value = defaultSteps(); if (mine) restore($('#steps')); }
+  if (!touched('#speed') && engine.supports_speed) { $('#speed').value = config.default_speed; if (mine) restore($('#speed')); $('#speed').dispatchEvent(new Event('input')); }
+  if (engines.length && remembered !== null && !mine && $('#voice').value) for (const id of ['voice', 'lang', 'steps', 'speed']) if (!$(`#${id}`).disabled) remember(id, $(`#${id}`).value); // storage describes the form again
   if (!touched('#bitrate')) restore($('#bitrate'));
   const ms = parseInt(store.get('form:throttle'), 10);
   if (!touched('#throttle') && !touched('#throttle-custom')) fillThrottle($('#throttle'), $('#throttle-custom'), ms >= 0 && ms <= +$('#throttle-custom').max ? ms : config.default_throttle_ms);
@@ -24,7 +29,7 @@ export function fillDefaults() {
 // The user's last choice (saved below) beats the server default while it is still valid.
 function restore(el) {
   const v = store.get(`form:${el.id}`), was = el.value;
-  if (v === null) return;
+  if (v === null || el.disabled) return; // a disabled field keeps the engine's fixed value
   el.value = v;
   if (!el.value || !el.checkValidity()) el.value = was; // e.g. a language the server no longer has
 }
@@ -35,35 +40,16 @@ $('#job-form').addEventListener('change', (e) => {
   e.target.dataset.touched = '1';
   e.target.removeAttribute('aria-invalid');
   const id = e.target.id === 'throttle-custom' ? 'throttle' : e.target.id;
-  if (REMEMBER.includes(id)) store.set(`form:${id}`, id === 'throttle' ? throttleValue($('#throttle'), $('#throttle-custom')) : e.target.value);
+  if (REMEMBER.includes(id)) remember(id, id === 'throttle' ? throttleValue($('#throttle'), $('#throttle-custom')) : e.target.value);
 });
-// Collapsed "Quality & speed" still shows the current values.
-function advSummary() {
-  const t = $('#throttle'), pause = throttleValue(t, $('#throttle-custom'));
-  const mode = t.value !== 'custom' ? t.selectedOptions[0]?.text.replace(/ \(.*/, '') : Number.isNaN(pause) ? '' : `${pause} ms pause`;
-  const steps = parseInt($('#steps').value, 10) || '?', speed = parseFloat($('#speed').value), kbps = parseInt($('#bitrate').value, 10);
-  $('#adv-summary').textContent = `· ${steps} steps · ${speed.toFixed(2)}× · ${kbps} kbps${mode ? ` · ${mode}` : ''}`;
-  // Plain-language effect of each setting (conversion time grows linearly with steps; see README).
-  const rel = steps / (config.default_steps || 8);
-  $('#steps-hint').textContent = `${steps < 5 ? 'Fast draft, rougher sound' : steps <= 12 ? 'Good balance of sound and speed' : 'Cleaner sound, slower'} · `
-    + (Math.abs(rel - 1) < 0.05 ? 'default conversion time' : `${rel.toFixed(1)}× the default conversion time`);
-  $('#speed-hint').textContent = speed === 1 ? 'Natural pace. Faster speech also converts faster.'
-    : `${speed < 1 ? 'Slower' : 'Faster'} than natural; audio is ${Math.round(Math.abs(1 / speed - 1) * 100)}% ${speed < 1 ? 'longer' : 'shorter'}.`;
-  $('#bitrate-hint').textContent = `${{ 64: 'Smallest files, fine for speech', 96: 'Clear speech, moderate size', 128: 'Best quality, larger files' }[kbps] || ''} · ≈ ${Math.round(kbps * 0.45)} MB per hour of audio`;
-  $('#throttle-hint').textContent = Number.isNaN(pause) ? 'Enter the pause after each part in ms (0–60000).' : pause === 0 ? 'Full speed. Uses the CPU nonstop; fans may spin up.'
-    : `Rests ${(pause / 1000).toLocaleString()} s after each part: slower, but the computer stays ${pause >= 3000 ? 'cool and quiet' : 'cooler'}.`;
-}
-$('#advanced').addEventListener('input', advSummary);
-$('#advanced').addEventListener('change', advSummary);
-
 export function throttleOptions(ms) {
   const preset = THROTTLE_PRESETS.some(([, v]) => v === ms);
   return THROTTLE_PRESETS.map(([n, v]) => `<option value="${v}"${v === ms ? ' selected' : ''}>${n} (${v} ms)</option>`).join('')
     + `<option value="custom"${preset ? '' : ' selected'}>Custom…</option>`;
 }
-function fillThrottle(sel, custom, ms) {
-  sel.innerHTML = throttleOptions(ms);
-  custom.value = ms;
+export function fillThrottle(sel, custom, ms) {
+  setOptions(sel, throttleOptions(ms));
+  custom.value = custom.defaultValue = ms;
   custom.hidden = sel.value !== 'custom';
 }
 // NaN for a blank custom pause: callers check validity instead of silently sending 0 (Turbo).
@@ -74,31 +60,29 @@ $('#throttle').addEventListener('change', (e) => {
   if (!custom.hidden) custom.focus();
 });
 
-// Audio element for voice previews.
-export const previewAudio = new Audio();
+// Visible player for voice previews, so a preview can be paused, replayed or stopped.
+export const previewAudio = $('#preview-audio');
 function playPreview(url) {
+  audio.pause(); // one voice at a time, however long the synthesis took
   if (previewAudio.src.startsWith('blob:')) URL.revokeObjectURL(previewAudio.src);
-  previewAudio.src = url;
+  previewAudio.src = url; previewAudio.hidden = false;
   playOr(previewAudio, () => setStatus($('#form-status'), 'The browser blocked playback. Tap Preview again to play.', 'error'));
 }
-previewAudio.addEventListener('ended', () => { URL.revokeObjectURL(previewAudio.src); previewAudio.removeAttribute('src'); });
 
 $('#preview-btn').addEventListener('click', async (e) => {
   const btn = e.target, st = $('#form-status');
-  btn.disabled = true; btn.textContent = 'Synthesizing…';
-  audio.pause();
+  btn.textContent = 'Synthesizing…';
   try {
-    const blob = await api('api/preview', { method: 'POST', json: {
+    const blob = await locked(btn, () => api('api/preview', { method: 'POST', json: { // the answer writes no field: only the button is locked
       voice: $('#voice').value, lang: $('#lang').value,
       steps: parseInt($('#steps').value, 10) || config.default_steps, speed: parseFloat($('#speed').value),
-    } });
+    } }));
     playPreview(URL.createObjectURL(blob));
     setStatus(st, '');
-  } catch (err) { setStatus(st, `Preview failed: ${err.message}`, 'error'); }
-  btn.disabled = config.engine_status !== 'ok'; btn.textContent = 'Preview';
+  } catch (err) { unexpected(err); setStatus(st, `Preview failed: ${err.message}`, 'error'); }
+  btn.textContent = 'Preview';
 });
 
-// ---------- new document form ----------
 $('#speed').addEventListener('input', (e) => { $('#speed-out').textContent = `${Number(e.target.value).toFixed(2)}×`; });
 
 const tabs = [$('#tab-paste'), $('#tab-file')];
@@ -138,7 +122,8 @@ function fillFromFile() {
   // file) restores the earlier pick. Either only if the user didn't change it meanwhile.
   if (fileLang) {
     const [from, to] = m.lang ? [fileLang.was, fileLang.lang] : [fileLang.lang, fileLang.was];
-    if (sel.value === from) { sel.value = to; sel.dataset.touched = '1'; }
+    const ok = langCodes(engine).includes(to);
+    if (sel.value === from) { if (ok) { fillLangs(sel, to); sel.dataset.touched = '1'; sel.dispatchEvent(new Event('langswitch')); } explain(sel, ok ? '' : `${langName(to)} (the file's language) is not available for ${engineLabel(engine.name)}; kept ${langName(from)}.`); }
   }
 }
 
@@ -154,17 +139,18 @@ async function pickFile(file) {
   info.textContent = `${file.name} — reading…`;
   const form = new FormData();
   form.append('file', file);
-  const langWas = $('#lang').value;
-  try {
+  const langWas = $('#lang').value; let done; // done: written once unlocked (a live region inside an inert scope is not announced)
+  try { await locked($('#job-form'), async () => { // the answer fills title, author and language
     const p = await api('api/parse', { method: 'POST', form });
     if (selectedFile !== file) return; // another file was picked meanwhile
-    const lang = [...$('#lang').options].find((o) => o.value === p.lang)?.value;
+    const lang = langCodes(engine).find((l) => l === p.lang); // the full list: the filter box narrows the options
     fileMeta = p;
     if (lang) fileLang = { lang, was: langWas };
     fillFromFile();
     const chars = (p.chapters || []).reduce((n, c) => n + (c.chars || 0), 0);
-    info.textContent = `${file.name} — ${p.chapters?.length || 0} chapters, ${chars.toLocaleString()} characters${lang ? ` · ${langName(lang)}` : ''}`;
-  } catch (err) {
+    done = `${file.name} — ${p.chapters?.length || 0} chapters, ${chars.toLocaleString()} characters${lang ? ` · ${langName(lang)}` : ''}`;
+  }, $('#file')); if (done) info.textContent = done; } catch (err) {
+    unexpected(err);
     if (selectedFile !== file) return;
     selectedFile = null;
     fillFromFile();
@@ -175,15 +161,15 @@ async function pickFile(file) {
 }
 $('#file').addEventListener('change', (e) => pickFile(e.target.files[0]));
 const drop = $('#drop');
-['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); if (creating) e.dataTransfer.dropEffect = 'none'; else drop.classList.add('over'); }));
 ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, () => drop.classList.remove('over')));
-drop.addEventListener('drop', (e) => { e.preventDefault(); if (e.dataTransfer.files[0]) pickFile(e.dataTransfer.files[0]); }); // dragged text: keep the file
+drop.addEventListener('drop', (e) => { e.preventDefault(); if (!creating && e.dataTransfer.files[0]) pickFile(e.dataTransfer.files[0]); }); // dragged text: keep the file
 // A file dropped elsewhere would make the browser open it and leave the Studio: on the
 // Documents page take it as the upload (also from the Paste tab), elsewhere refuse it.
 ['dragover', 'drop'].forEach((ev) => addEventListener(ev, (e) => {
   if (!e.dataTransfer?.types.includes('Files') || drop.contains(e.target)) return;
   e.preventDefault();
-  if (view !== 'home') { e.dataTransfer.dropEffect = 'none'; return; }
+  if (view !== 'home' || creating) { e.dataTransfer.dropEffect = 'none'; return; }
   if (ev === 'drop' && e.dataTransfer.files[0]) { selectTab($('#tab-file')); pickFile(e.dataTransfer.files[0]); }
 }));
 
@@ -212,18 +198,18 @@ $('#job-form').addEventListener('submit', async (e) => {
     if (!text) return missing($('#text'), 'Paste some text to convert.');
     req = { method: 'POST', json: { ...fields, text } };
   }
-  // Only the submitted source is cleared afterwards: the other tab keeps its text or file.
-  const usedFile = fileMode(), sentFile = selectedFile;
-  const sent = { title: $('#title').value, author: $('#author').value, ...(usedFile ? {} : { text: $('#text').value }) };
-  btn.disabled = true;
+  const usedFile = fileMode(); // only the submitted source is cleared: the other tab keeps its text or file
   setStatus(st, 'Creating…');
+  creating = true; let done;
   try {
-    const job = await api('api/jobs', req);
-    upsert(job);
-    setStatus(st, `Queued “${job.title}” (${job.total_chunks} chunks).`, 'ok');
-    // Keep anything typed or picked while the upload ran.
-    for (const [k, v] of Object.entries(sent)) if ($(`#${k}`).value === v) $(`#${k}`).value = '';
-    if (usedFile && selectedFile === sentFile) { $('#file').value = ''; pickFile(null); }
-  } catch (err) { setStatus(st, err.message, 'error'); }
-  btn.disabled = false;
+    await locked($('#job-form'), async () => { // nothing can be typed meanwhile: the form is cleared as it was sent
+      const job = await api('api/jobs', req);
+      upsert(job);
+      done = [`Queued “${job.title}” (${job.total_chunks} chunks).`, 'ok'];
+      for (const k of usedFile ? ['title', 'author'] : ['title', 'author', 'text']) $(`#${k}`).value = '';
+      if (usedFile) { $('#file').value = ''; pickFile(null); }
+    }, btn);
+  } catch (err) { unexpected(err); done = [err.message, 'error']; }
+  creating = false;
+  setStatus(st, ...done); // after the unlock, so it is announced
 });
