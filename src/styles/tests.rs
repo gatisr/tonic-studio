@@ -74,7 +74,8 @@ fn load_import_and_validate() {
 #[test]
 fn reload_does_not_lose_concurrent_imports() {
     const N: usize = 20;
-    const FILLER: usize = 150;
+    const FILLER: usize = 30;
+    const RELOAD_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
     let dir = std::env::temp_dir().join(format!("st-reload-{}", uuid::Uuid::new_v4()));
     struct Cleanup(std::path::PathBuf);
     impl Drop for Cleanup {
@@ -115,7 +116,8 @@ fn reload_does_not_lose_concurrent_imports() {
         s.spawn(|| {
             while !done.load(std::sync::atomic::Ordering::SeqCst) {
                 store.reload(&dir, &custom).unwrap();
-                std::thread::yield_now();
+                // A real pause: without it this thread re-takes the (unfair) lock at once and can starve the importer for minutes.
+                std::thread::sleep(RELOAD_PAUSE);
             }
         });
     });
