@@ -1,14 +1,16 @@
-import { $ } from './core.js';
+import { $, booted } from './core.js';
 import { fillAbout } from './about.js';
 import { enterVoices } from './voices.js';
 import { closeActivity, openActivity } from './activity.js';
 import { enterFiles } from './files.js';
 import { openNorm } from './rules.js';
+import { enterSettings } from './settings.js';
 
 // ---------- views: Files and Activity are pages (#files, #activity), not modals — easier on mobile ----------
 const VIEWS = {
   voices: { enter: enterVoices },
   normalizers: { enter: openNorm },
+  settings: { enter: enterSettings },
   about: { enter: fillAbout },
   files: { enter: enterFiles }, activity: { enter: openActivity, leave: closeActivity } };
 export let view = null; // set by route() on load
@@ -25,6 +27,6 @@ export function route() {
   document.title = view === 'home' ? 'Tonic Studio' : `${h.textContent} · Tonic Studio`;
   scrollTo(0, 0);
   if (view !== 'home') h.focus();
-  VIEWS[view]?.enter?.();
+  booted.then(() => { if (view === next) VIEWS[view]?.enter?.(); });
 }
 addEventListener('hashchange', route);

@@ -1,9 +1,11 @@
-import { $, api, esc, setStatus } from './core.js';
-import { config, langName } from './status.js';
+import { $, api, locked, isLocked, UserError, unexpected, esc, setOptions, setStatus } from './core.js';
+import { config, langName, loadOk, loadFailed } from './status.js';
 import { view } from './router.js';
+import { afterSave, keepFocus } from './rules-focus.js';
 
 // ---------- normalizers: editor for the text rules (src/normalizers.json format) ----------
 const norm = { rules: null, saved: '', custom: false, lang: '', q: '', bad: new Map(), open: new Set(), confirm: null, seq: 0, timer: null, autoTry: false };
+const page = () => $('main[data-view="normalizers"]'); // what a request locks
 // kind -> [section title, "from" name, "to" name, add-button label, hint]
 const NORM_KINDS = {
   replace: ['Replacements', 'text', 'replacement', 'Add replacement', 'Exact text, replaced everywhere it appears. An empty replacement removes the text.'],
@@ -49,24 +51,24 @@ function normPayload() {
   return out;
 }
 
-// `onlySaved`: update the saved baseline but keep the draft (edited while a save was in flight).
-function setNorm(r, onlySaved = false) {
+function setNorm(r, remap = null) { // remap: see afterSave; none = the rows keep their place only if nothing changed
   const rules = { '*': {}, ...r.rules };
   for (const v of Object.values(rules)) { v.replace ||= []; v.regex ||= []; }
-  if (onlySaved) { Object.assign(norm, { saved: JSON.stringify(rules), custom: !!r.custom }); return normState(); }
-  Object.assign(norm, { rules, saved: JSON.stringify(rules), custom: !!r.custom, confirm: null });
-  norm.bad.clear();
+  const was = JSON.stringify([norm.lang, norm.rules]);
+  Object.assign(norm, { rules, saved: JSON.stringify(rules), custom: !!r.custom, confirm: null }); norm.bad.clear();
   if (!Object.hasOwn(rules, norm.lang)) norm.lang = Object.hasOwn(rules, config.default_lang) ? config.default_lang : '*';
-  renderNorm();
+  renderNorm(remap ?? (was === JSON.stringify([norm.lang, norm.rules]) ? undefined : () => null));
 }
-async function loadNorm() {
-  try { setNorm(await api('api/normalizers')); setStatus($('#norm-status'), ''); }
-  catch (err) {
+let loading = null; // one GET per visit: a re-entry during the load shares it
+const loadNorm = () => (loading ??= fetchNorm().finally(() => { loading = null; })), lockPage = (fn) => locked(page(), fn, () => $('#norm-status'));
+async function fetchNorm() {
+  setStatus($('#norm-status'), 'Loading…');
+  try { setNorm(await lockPage(() => api('api/normalizers'))); setStatus($('#norm-status'), ''); loadOk('rules'); } catch (err) { unexpected(err); loadFailed('rules', 'Could not load the text rules.', err, () => (normDirty() ? loadOk('rules') : isLocked(page(), openNorm) || loadNorm())); // a draft is never overwritten
     setStatus($('#norm-status'), `Couldn't load the rules: ${err.message}`, 'error');
-    if (!norm.rules) $('#norm-lists').innerHTML = '<p class="muted">Open this page again to retry.</p>';
+    if (!norm.rules) $('#norm-lists').innerHTML = '<p class="muted">Retrying…</p>';
   }
 }
-export async function openNorm() {
+export async function openNorm() { if (isLocked(page(), renderNorm)) return; // a load/save/reset is running: its completion draws the page
   if (!normDirty()) await loadNorm(); // keep an unsaved draft across page switches
   else renderNorm();
   const ta = $('#norm-try-text');
@@ -74,26 +76,25 @@ export async function openNorm() {
   testSoon(0);
 }
 
-export function renderNorm() {
-  if (!norm.rules) return;
+export function renderNorm(remap) {
+  if (!norm.rules || isLocked(page(), renderNorm)) return;
   renderLangs();
-  renderRules();
-  renderJson();
+  keepFocus(document, () => { renderRules(); renderJson(); }, remap);
   normState();
 }
 function renderLangs() {
   const langs = Object.keys(norm.rules).sort((a, b) => (a === '*' ? -1 : b === '*' ? 1 : a.localeCompare(b)));
-  $('#norm-lang').innerHTML = langs.map((l) => {
+  setOptions($('#norm-lang'), langs.map((l) => {
     const n = norm.rules[l].replace.length + norm.rules[l].regex.length;
     return `<option value="${esc(l)}"${l === norm.lang ? ' selected' : ''}>${l === '*' ? '* (all languages)' : esc(langName(l))} · ${n} rule${n === 1 ? '' : 's'}</option>`;
-  }).join('');
+  }).join(''));
   const extra = config.langs.filter((l) => !Object.hasOwn(norm.rules, l));
-  $('#norm-add').innerHTML = '<option value="">Choose…</option>' + extra.map((l) => `<option value="${esc(l)}">${esc(langName(l))}</option>`).join('');
+  setOptions($('#norm-add'), '<option value="">Choose…</option>' + extra.map((l) => `<option value="${esc(l)}">${esc(langName(l))}</option>`).join(''));
   $('#norm-add').closest('.field').hidden = !extra.length;
   const tl = $('#norm-try-lang'), all = config.langs.length ? config.langs : [config.default_lang];
   if (tl.options.length !== all.length) { // config may arrive after the rules
     const was = tl.value || (norm.lang !== '*' ? norm.lang : config.default_lang);
-    tl.innerHTML = all.map((l) => `<option value="${esc(l)}">${esc(langName(l))}</option>`).join('');
+    setOptions(tl, all.map((l) => `<option value="${esc(l)}">${esc(langName(l))}</option>`).join(''));
     tl.value = all.includes(was) ? was : config.default_lang;
   }
 }
@@ -159,7 +160,7 @@ function jsonError(text, type) {
     const v = JSON.parse(text);
     const ok = type === 'array' ? Array.isArray(v) : type === 'object' ? v && typeof v === 'object' && !Array.isArray(v) : type === 'number' ? Number.isInteger(v) : typeof v === type;
     return ok ? '' : `Must be ${what}`;
-  } catch (e) { return esc(e.message); }
+  } catch (e) { unexpected(e); return esc(e.message); }
 }
 
 function normState() {
@@ -295,16 +296,14 @@ $('#norm-add-go').addEventListener('click', () => {
 });
 
 async function saveNorm() {
-  if ($('#norm-save').disabled) return;
-  const btn = $('#norm-save'), st = $('#norm-status');
-  btn.disabled = true;
+  const st = $('#norm-status'); if ($('#norm-save').disabled || isLocked(page())) return; // Ctrl+S still reaches the page while it is locked: one request at a time
   setStatus(st, 'Saving…');
   try {
-    const sent = JSON.stringify(normPayload());
-    const r = await api('api/normalizers', { method: 'PUT', json: { rules: JSON.parse(sent) } });
-    setNorm(r, JSON.stringify(normPayload()) !== sent);
-    setStatus(st, 'Saved.', 'ok');
-  } catch (err) { setStatus(st, `Not saved: ${err.message}`, 'error'); normState(); }
+    const lang = norm.lang, old = structuredClone(norm.rules[lang]), was = document.activeElement;
+    const r = await lockPage(() => api('api/normalizers', { method: 'PUT', json: { rules: normPayload() } }));
+    setNorm(r, afterSave(old, () => (norm.lang === lang ? norm.rules[lang] : {})));
+    setStatus(st, 'Saved.', 'ok'); if (was.disabled) st.focus(); // the Save button just went disabled (nothing to save): never body
+  } catch (err) { unexpected(err); setStatus(st, `Not saved: ${err.message}`, 'error'); normState(); }
 }
 $('#norm-save').addEventListener('click', saveNorm);
 $('#norm-export').addEventListener('click', () => {
@@ -332,17 +331,14 @@ $('#norm-file').addEventListener('change', async (e) => {
     const rules = obj && typeof obj.rules === 'object' ? obj.rules : obj; // accepts the export or a GET response
     const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
     const FORMAT = 'expected {"<lang>": {"replace": [[from, to], ...], "regex": [[pattern, to], ...]}, ...}';
-    if (!isObj(rules) || !Object.values(rules).every(isObj)) throw new Error(FORMAT);
-    const prev = { rules: norm.rules, saved: norm.saved, custom: norm.custom, lang: norm.lang, bad: new Map(norm.bad) };
-    try { setNorm({ rules, custom: prev.custom }); } catch { // shape the editor can't show: keep the current draft
-      Object.assign(norm, prev);
-      renderNorm();
-      throw new Error(FORMAT);
-    }
-    norm.saved = prev.saved; // stays "unsaved" until Save
+    const pairs = (l) => l == null || (Array.isArray(l) && l.every(Array.isArray)); // what the editor can show
+    if (!isObj(rules) || !Object.values(rules).every((l) => isObj(l) && pairs(l.replace) && pairs(l.regex))) throw new UserError(FORMAT);
+    const saved = norm.saved;
+    setNorm({ rules, custom: norm.custom });
+    norm.saved = saved; // stays "unsaved" until Save
     normChanged();
     setStatus(st, `Imported ${file.name}: it replaces the rules of all languages. Check it with Try it, then Save.`, 'ok');
-  } catch (err) { setStatus(st, `Couldn't import ${file.name}: ${err.message}`, 'error'); }
+  } catch (err) { unexpected(err); setStatus(st, `Couldn't import ${file.name}: ${err.message}`, 'error'); }
 });
 $('#norm-discard').addEventListener('click', () => { norm.confirm = 'discard'; normState(); $('[data-confirm="no"]').focus(); });
 $('#norm-reset').addEventListener('click', () => { norm.confirm = 'reset'; normState(); $('[data-confirm="no"]').focus(); });
@@ -356,8 +352,9 @@ $('#norm-confirm').addEventListener('click', async (e) => {
     setNorm({ rules: JSON.parse(norm.saved), custom: norm.custom });
     setStatus(st, 'Changes discarded.');
   } else if (btn.dataset.confirm === 'yes') {
-    try { setNorm(await api('api/normalizers', { method: 'DELETE' })); setStatus(st, 'Reset to the built-in rules.', 'ok'); }
-    catch (err) { setStatus(st, `Couldn't reset: ${err.message}`, 'error'); }
+    setStatus(st, 'Resetting…');
+    try { setNorm(await lockPage(() => api('api/normalizers', { method: 'DELETE' }))); setStatus(st, 'Reset to the built-in rules.', 'ok'); }
+    catch (err) { unexpected(err); setStatus(st, `Couldn't reset: ${err.message}`, 'error'); }
   }
   normState();
   $(btn.dataset.confirm === 'no' ? `#norm-${what}` : '#norm-lang').focus();
@@ -382,7 +379,7 @@ async function testNorm() {
     out.textContent = r.text;
     out.classList.remove('stale');
     errBox.hidden = true;
-  } catch (err) {
+  } catch (err) { unexpected(err);
     if (seq !== norm.seq) return;
     errBox.textContent = err.message;
     errBox.hidden = false;

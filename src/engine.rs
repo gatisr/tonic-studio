@@ -10,30 +10,15 @@ use rand::RngExt;
 use rand_distr::StandardNormal;
 use tokio_util::sync::CancellationToken;
 
-use crate::preprocess::{UnicodeIndexer, encode, is_supported_lang};
+use crate::preprocess::{UnicodeIndexer, is_supported_lang};
 use crate::styles::Style;
+use crate::text_rules::encode_with;
+use crate::voices::style_of;
 
-#[derive(Debug, thiserror::Error)]
-pub enum SynthError {
-    #[error("cancelled")]
-    Cancelled,
-    #[error("unknown voice '{0}'")]
-    UnknownVoice(String),
-    #[error("model is still loading")]
-    NotReady,
-    #[error("{0}")]
-    InvalidInput(String),
-    #[error("timed out")]
-    Timeout,
-    #[error("inference failed: {0}")]
-    Backend(String),
-}
+/// Opaque per-backend voice: Supertonic `Arc<Style>`, cloned voices `Arc<ClonedVoice>`.
+pub type VoiceData = std::sync::Arc<dyn std::any::Any + Send + Sync>;
 
-impl From<ort::Error> for SynthError {
-    fn from(e: ort::Error) -> Self {
-        SynthError::Backend(e.to_string())
-    }
-}
+pub use crate::synth_error::SynthError;
 
 /// One synthesis backend instance; lives on the single inference worker thread.
 /// Mockable so tests run without model weights (see `crate::mock`).
@@ -41,16 +26,26 @@ pub trait SynthBackend: Send {
     fn sample_rate(&self) -> u32;
     /// Synthesize ONE already-chunked text (backend does preprocessing + encoding itself).
     /// Returns mono f32 samples in [-1, 1]. Returns short silence (not an error) if the text has
-    /// nothing pronounceable. Must check `cancel` before every diffusion step.
+    /// nothing pronounceable. Must check `cancel` before every diffusion step. A `voice` of the
+    /// wrong type is `SynthError::UnknownVoice`.
     fn synth(
         &mut self,
         text: &str,
         lang: &str,
-        style: &Style,
+        voice: &VoiceData,
         steps: u32,
         speed: f32,
         cancel: &CancellationToken,
     ) -> Result<Vec<f32>, SynthError>;
+    /// Cloning: 24 kHz mono reference audio -> backend codes (stored as `voices/<id>/codes.bin`).
+    fn clone_voice(&mut self, _pcm: &[f32]) -> Result<Vec<u8>, SynthError> {
+        Err(SynthError::Unsupported)
+    }
+    /// Child process to count in `/api/stats` (OmniVoice worker).
+    fn child_pid(&self) -> Option<u32> {
+        None
+    }
+    fn set_text_rules(&mut self, _on: bool) {}
 }
 
 pub struct OnnxBackend {
@@ -69,6 +64,7 @@ pub struct ModelInfo {
     base_chunk_size: usize,
     chunk_compress_factor: usize,
     latent_dim: usize,
+    pub rules: bool,
 }
 
 /// One chunk, encoded and measured, ready for the diffusion loop (batch of 1).
@@ -119,6 +115,7 @@ impl ModelInfo {
             base_chunk_size: get("ae", "base_chunk_size")?,
             chunk_compress_factor: get("ttl", "chunk_compress_factor")?,
             latent_dim: get("ttl", "latent_dim")?,
+            rules: true,
         })
     }
 
@@ -150,7 +147,7 @@ impl ModelInfo {
         if !(speed.is_finite() && speed > 0.0) {
             return Err(SynthError::InvalidInput(format!("invalid speed {speed}")));
         }
-        let Some(ids) = encode(text, lang, &self.indexer) else {
+        let Some(ids) = encode_with(self.rules, text, lang, &self.indexer) else {
             return Ok(None);
         };
         let t = ids.len();
@@ -233,22 +230,25 @@ impl SynthBackend for OnnxBackend {
     fn sample_rate(&self) -> u32 {
         self.info.sample_rate
     }
+    fn set_text_rules(&mut self, on: bool) {
+        self.info.rules = on;
+    }
 
     fn synth(
         &mut self,
         text: &str,
         lang: &str,
-        style: &Style,
+        voice: &VoiceData,
         steps: u32,
         speed: f32,
         cancel: &CancellationToken,
     ) -> Result<Vec<f32>, SynthError> {
+        let style = style_of(voice)?;
         let stage_t0 = Instant::now();
         let Some(p) = self.info.prepare(&mut self.dp, text, lang, style, speed)? else {
             return Ok(self.info.silence());
         };
         let dp_time = stage_t0.elapsed();
-
         let stage_t0 = Instant::now();
         let text_emb = p.text_emb(&mut self.text_enc, style)?;
         let text_enc_time = stage_t0.elapsed();
@@ -323,7 +323,7 @@ mod tests {
         let dir = models_dir();
         let tmp = std::env::temp_dir().join("tonic-studio-engine-test-custom");
         let styles = StyleStore::load(&dir, &tmp).unwrap();
-        let style = styles.get("M3").unwrap();
+        let style: VoiceData = styles.get("M3").unwrap();
         let mut be = OnnxBackend::load(&dir, 4).unwrap();
         for (s, name) in [
             (&be.dp, "dp"),

@@ -6,6 +6,8 @@
 <title>Tonic Studio</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="engine.css">
+<link rel="stylesheet" href="voices.css">
 <script>
   // Apply stored theme before first paint to avoid a flash.
   try { const t = localStorage.getItem('theme'); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
@@ -21,6 +23,7 @@
     <a href="#normalizers" class="nav-link" data-nav="normalizers">Text rules</a>
     <a href="#files" class="nav-link" data-nav="files">Files</a>
     <a href="#activity" class="nav-link" data-nav="activity">Activity</a>
+    <a href="#settings" class="nav-link" data-nav="settings">Settings</a>
     <a href="#about" class="nav-link" data-nav="about">About</a>
   </nav>
   <div class="topbar-tools">
@@ -29,6 +32,8 @@
   </div>
 </header>
 <div id="engine-banner" class="banner" role="status" hidden></div>
+<div id="load-banner" class="banner error" role="status" hidden></div>
+<div id="statusbar" class="statusbar" role="region" aria-label="Server resources"><div id="sb-items" class="sb-items"><span class="sb-item muted" data-key="loading">Loading resource usage…</span></div></div>
 
 <main class="container" data-view="home">
   <section class="card" aria-labelledby="new-h">
@@ -59,18 +64,19 @@
         <div class="field">
           <label for="voice">Voice</label>
           <div class="row">
-            <select id="voice" name="voice"></select>
+            <select id="voice" name="voice" aria-describedby="voice-hint"></select>
             <button type="button" id="preview-btn" class="btn">Preview</button>
           </div>
+          <audio id="preview-audio" class="preview-audio" controls hidden aria-label="Voice preview"></audio>
         </div>
-        <div class="field"><label for="lang">Language</label><select id="lang" name="lang"></select></div>
+        <div class="field"><label for="lang">Language</label><div class="row"><input type="search" class="lang-q" data-for="lang" placeholder="Filter…" aria-label="Filter languages" autocomplete="off" hidden><select id="lang" name="lang"></select></div></div>
       </div>
 
       <details class="advanced" id="advanced">
         <summary>Quality &amp; speed <span id="adv-summary" class="muted"></span></summary>
         <div class="grid">
         <div class="field">
-          <label for="steps">Quality steps <span class="muted">(1–50)</span></label>
+          <label for="steps">Quality steps <span class="muted" id="steps-range">(1–50)</span></label>
           <input id="steps" name="steps" type="number" min="1" max="50" value="8" required aria-describedby="steps-hint">
           <p class="hint" id="steps-hint"></p>
         </div>
@@ -106,7 +112,7 @@
 
   <section aria-labelledby="jobs-h">
     <div class="section-head">
-      <h2 id="jobs-h">Documents</h2>
+      <h2 id="jobs-h" tabindex="-1">Documents</h2>
       <span id="live" class="muted small" aria-live="polite"></span>
       <p id="job-announce" class="sr-only" role="status"></p>
     </div>
@@ -123,7 +129,7 @@
 </main>
 
 <main class="container view" data-view="normalizers" aria-labelledby="norm-h" hidden>
-  <div class="view-head">
+  <div class="view-head" id="norm-head">
     <div class="section-head">
       <h2 id="norm-h" tabindex="-1">Text rules</h2>
       <span id="norm-source" class="pill"></span>
@@ -148,7 +154,7 @@
           <span id="norm-bad" class="small error" role="status" hidden></span>
         </div>
         <div id="norm-confirm"></div>
-        <p id="norm-status" class="status" role="status"></p>
+        <p id="norm-status" class="status" role="status" tabindex="-1"></p>
       </div>
       <section class="card norm-try" aria-labelledby="norm-try-h">
         <div class="section-head"><h3 id="norm-try-h">Try it</h3><span class="muted small">uses unsaved changes</span></div>
@@ -192,18 +198,46 @@
     <h2 id="voices-h" tabindex="-1">Voices</h2>
   </div>
   <p id="voices-status" class="status" role="status"></p>
-  <section class="card" aria-label="Installed voices"><div id="voice-list"></div></section>
-  <section class="card" aria-labelledby="import-h">
+  <p id="voice-default" class="hint"></p>
+  <div id="voice-sections"></div>
+  <div id="voice-forms" hidden>
     <form id="import-form">
-      <h3 id="import-h">Import custom voice style</h3>
-      <p class="hint">A Supertonic voice style <code>.json</code>, the same format as the built-in voices in the models folder (<code>voice_styles/</code>). Preview it from the Documents form once imported.</p>
+      <p class="hint">A Supertonic voice style <code>.json</code>, the same format as the built-in voices in the models folder (<code>voice_styles/</code>). Preview it with ▶ Try once imported.</p>
       <div class="field"><label for="imp-file">Style file (.json)</label><input id="imp-file" type="file" accept=".json,application/json" required></div>
       <div class="field"><label for="imp-name">Name (optional)</label><input id="imp-name" autocomplete="off" placeholder="from file name" aria-describedby="imp-name-hint"><p class="hint" id="imp-name-hint">Letters A–Z, digits, _ and -, up to 64 characters. Empty: taken from the file name.</p></div>
       <label class="check"><input type="checkbox" id="imp-overwrite"> Replace a custom voice with the same name</label>
       <p id="imp-status" class="status" role="status"></p>
       <button type="submit" class="btn primary">Import</button>
     </form>
-  </section>
+    <form id="clone-form" novalidate>
+      <fieldset id="clone-fields" class="clone-fields"><legend class="sr-only">New voice</legend>
+        <p class="hint" id="cv-hint"></p>
+        <div class="grid">
+          <div class="field"><label for="cv-name">Name</label><input id="cv-name" maxlength="80" autocomplete="off"></div>
+          <div class="field"><label for="cv-lang">Language</label><input type="search" class="lang-q" data-for="cv-lang" placeholder="Filter languages…" aria-label="Filter languages" autocomplete="off" hidden><select id="cv-lang"></select></div>
+        </div>
+        <div class="grid">
+          <div class="field"><label for="cv-file">Upload audio</label><input type="file" id="cv-file" accept="audio/*,video/*"></div>
+          <div class="field"><span class="field-label">Or record</span>
+            <div class="row clone-rec"><button type="button" class="btn" id="cv-rec">● Record</button><meter id="cv-level" min="0" max="1" aria-label="Input level"></meter><output id="cv-time" aria-label="Recording time" aria-live="off">0:00</output></div>
+          </div>
+        </div>
+        <canvas id="cv-wave" class="clone-wave" width="900" height="120" role="img" aria-label="Waveform of the audio. Drag to choose the part to keep."></canvas>
+        <div class="row clone-trim">
+          <label for="cv-start">Start (s)</label><input id="cv-start" type="number" min="0" step="0.1" value="0">
+          <label for="cv-end">End (s)</label><input id="cv-end" type="number" min="0" step="0.1" value="0">
+          <button type="button" class="btn" id="cv-play" disabled>▶ Listen to selection</button>
+        </div>
+        <p id="cv-len" class="hint">No audio yet.</p>
+        <div class="field"><label for="cv-text">Reference text <span class="muted">(what is said in the audio)</span></label>
+          <textarea id="cv-text" rows="3" maxlength="500"></textarea>
+          <button type="button" class="btn tiny" id="cv-recognize" disabled>Recognize</button>
+        </div>
+        <p id="cv-status" class="status" role="status" tabindex="-1"></p>
+        <div class="controls"><button type="submit" class="btn primary" id="cv-save" disabled>Save voice</button><button type="button" class="btn" id="cv-try" hidden>Try the new voice</button></div>
+      </fieldset>
+    </form>
+  </div>
 </main>
 
 <main class="container view" data-view="activity" aria-labelledby="activity-h" hidden>
@@ -241,6 +275,30 @@
 </main>
 
 
+<main class="container view" data-view="settings" aria-labelledby="settings-h" hidden>
+  <div class="view-head"><h2 id="settings-h" tabindex="-1">Settings</h2></div>
+  <form id="settings-form" class="card settings" novalidate>
+    <h3>Models</h3>
+    <p class="hint">Unloading frees memory; the next request loads the model again, which takes a moment.</p>
+    <div id="set-engines"></div>
+    <h3>Defaults</h3>
+    <div class="grid">
+      <div class="field"><label for="set-voice">Default voice</label><select id="set-voice"></select></div>
+      <div class="field"><label for="set-lang">Default language</label><select id="set-lang"></select></div>
+    </div>
+    <details id="set-whisper"><summary id="set-whisper-h">Speech recognition for voice cloning (optional)</summary><p class="hint" id="set-whisper-hint">Fills in the reference text when cloning a voice. Audio is sent only to the server you set here.</p>
+    <div class="grid">
+      <div class="field"><label for="set-wkind">Server type</label>
+        <select id="set-wkind"><option value="off">Off</option><option value="wyoming">Wyoming (tcp://)</option><option value="openai">OpenAI-compatible (http://)</option></select></div>
+      <div class="field"><label for="set-wurl">Server URL</label><input id="set-wurl" autocomplete="off" spellcheck="false"></div>
+      <div class="field"><label for="set-wmodel">Model name <span class="muted">(optional)</span></label><input id="set-wmodel" autocomplete="off"></div>
+      <div class="field"><label for="set-wlang">Language <span class="muted">(optional code, e.g. en)</span></label><input id="set-wlang" autocomplete="off"></div>
+    </div></details>
+    <p id="set-status" class="status" role="status" tabindex="-1"></p>
+    <div class="controls"><button type="submit" class="btn primary" id="set-save">Save</button><button type="button" class="btn" id="set-wtest" title="Saves, then checks that the server answers">Test Whisper</button></div>
+  </form>
+</main>
+
 <main class="container view" data-view="about" aria-labelledby="about-h" hidden>
   <div class="view-head"><h2 id="about-h" tabindex="-1">About</h2></div>
 
@@ -263,12 +321,12 @@
 
   <section class="card" aria-labelledby="proj-h">
     <h3 id="proj-h">Tonic Studio</h3>
-    <p class="about-text">Runs the <a href="https://huggingface.co/supertone-oss-archive/supertonic-3" target="_blank" rel="noopener">Supertonic 3</a> text-to-speech model on this computer, with no cloud or account. It has two parts:</p>
+    <p class="about-text">Runs text-to-speech models on this computer, with no cloud or account. It has two parts:</p>
     <ul class="about-text">
       <li><strong>Speech API</strong> for Home Assistant and other apps: fast announcements, compatible with <code>supertonic serve</code> and the OpenAI Speech API.</li>
       <li><strong>Document Studio</strong>: turns long texts and e-books into MP3 audiobooks with chapters.</li>
     </ul>
-    <dl class="facts" id="about-facts"></dl>
+    <ul class="about-text engine-list" id="about-engines" aria-label="Installed speech engines"></ul><dl class="facts" id="about-facts"></dl>
     <p class="about-links">
       <a id="about-repo" href="https://github.com/gatisr/tonic-studio" target="_blank" rel="noopener">GitHub <span aria-hidden="true">↗</span></a>
       <a href="docs.html" target="_blank" rel="noopener">API docs <span aria-hidden="true">↗</span></a>

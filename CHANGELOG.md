@@ -2,6 +2,38 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.5.0] - 2026-12-22
+
+### Added
+
+- **Style mixer:** blend 2–4 Supertonic styles into a new one, on the Voices page or with `POST /v1/styles/mix`.
+- **Default voice and language** in Settings. The voice is also used by `/v1` requests that name none; `/v1/audio/speech` keeps `DEFAULT_LANG`.
+- **Model memory:** keep the model loaded, unload it when idle, or load it on demand. The status bar shows its state, CPU and RAM, with Load and Unload.
+- **Text rules switch.** Without the rules Supertonic reads numbers and abbreviations poorly.
+- New Voices page, with readable voice names and your own styles easy to find.
+
+### Added for servers with more engines
+
+Tonic Studio alone, for example in Docker, still runs only Supertonic 3, so it has no voice cloning. [Tonic Metal](https://github.com/gatisr/tonic-metal) 0.2.0 for Apple Silicon Macs is built on this version and adds **OmniVoice** (voice cloning) and **VoXtream3** (72 languages, voice cloning).
+
+- The voice decides which engine speaks. `/api/engines` lists the engines and `/v1/styles` names the `engine`, `kind` and a readable `label` of every voice.
+- Engines are turned on deliberately: a new install starts with the default engine only. Turn engines on or off, and delete their downloaded files, in Settings; your cloned voices stay.
+- Voice cloning in the Studio and in `/api/voices`. A Whisper server (Wyoming or OpenAI-compatible) can write the transcript of the recording.
+
+### Changed
+
+- A failed model load or download is tried again by itself (after 1 minute, then less often, up to every 15 minutes) instead of only after a restart.
+
+### Changed for projects that embed the crate
+
+`api::serve(config)` is unchanged. Breaking:
+
+- `api::serve_with` takes a `Vec<EngineSpec>` instead of a backend loader; the first engine is the default. `Scheduler::spawn` is now `Scheduler::spawn_with`.
+- `SynthBackend::synth` takes `voice: &VoiceData` instead of `style: &Style` (see `voices::style_of`).
+- `JobManager::new` takes `engines` instead of `scheduler` and `styles`, and `converting()` also returns the voice. `AppState` has `engines`, `cloned` and `started` instead of `scheduler`.
+- New enum variants `SynthError::{Unsupported, ModelLost}` and `StyleKind::Cloned`, and new fields in `ModelInfo` and `MockBackend`.
+- The style handlers and types are no longer public in `api::v1`, and `api::studio::delete_voice` is now `api::voices::delete`.
+
 ## [1.4.0] - 2026-12-06
 
 ### Added
@@ -58,6 +90,7 @@ First release.
 - The app never runs as root: it runs as `PUID:PGID` (default 1000:1000). It answers only to IP addresses and local names unless `ALLOWED_HOSTS` adds more, and other websites can only synthesize speech through it.
 - The API reference at `/docs.html`, generated from the code.
 
+[1.5.0]: https://github.com/gatisr/tonic-studio/releases/tag/v1.5.0
 [1.4.0]: https://github.com/gatisr/tonic-studio/releases/tag/v1.4.0
 [1.3.0]: https://github.com/gatisr/tonic-studio/releases/tag/v1.3.0
 [1.2.0]: https://github.com/gatisr/tonic-studio/releases/tag/v1.2.0

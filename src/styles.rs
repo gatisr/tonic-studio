@@ -20,6 +20,7 @@ pub struct Style {
 pub enum StyleKind {
     Builtin,
     Custom,
+    Cloned,
 }
 
 #[derive(Debug, Clone)]
@@ -158,14 +159,15 @@ impl StyleStore {
 
     /// Replace the store's contents with a fresh `load` (used after first-run model download).
     pub fn reload(&self, models_dir: &Path, custom_dir: &Path) -> anyhow::Result<()> {
-        let fresh = Self::load(models_dir, custom_dir)?
+        // Write lock across disk read + replace: serializes with import/remove.
+        let mut map = self
+            .entries
+            .write()
+            .map_err(|_| anyhow!("style store poisoned"))?;
+        *map = Self::load(models_dir, custom_dir)?
             .entries
             .into_inner()
             .map_err(|_| anyhow!("poisoned"))?;
-        *self
-            .entries
-            .write()
-            .map_err(|_| anyhow!("style store poisoned"))? = fresh;
         Ok(())
     }
 
@@ -300,77 +302,4 @@ impl StyleStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn style_json(d: usize) -> Value {
-        json!({"style_ttl": {"dims": [1, 2, d], "data": vec![vec![vec![0.5; d]; 2]]},
-               "style_dp": {"dims": [1, 1, 2], "data": [0.1, 0.2]}})
-    }
-
-    #[test]
-    fn load_import_and_validate() {
-        let dir = std::env::temp_dir().join(format!("st-styles-{}", uuid::Uuid::new_v4()));
-        let custom = dir.join("custom");
-        std::fs::create_dir_all(dir.join("voice_styles")).unwrap();
-        std::fs::write(dir.join("voice_styles/M1.json"), style_json(3).to_string()).unwrap();
-        let store = StyleStore::load(&dir, &custom).unwrap();
-        assert_eq!(store.list(), vec![("M1".into(), StyleKind::Builtin, None)]);
-        assert_eq!(store.get("M1").unwrap().ttl.dim(), (1, 2, 3));
-
-        assert!(
-            store.import(&custom, "M1", &style_json(3), true).is_err(),
-            "builtin protected"
-        );
-        assert!(
-            store
-                .import(&custom, "bad name", &style_json(3), false)
-                .is_err()
-        );
-        assert!(
-            store
-                .import(&custom, "Mine", &style_json(4), false)
-                .is_err(),
-            "dims mismatch"
-        );
-        let huge = json!({"style_ttl": {"dims": [1, 1, u64::MAX], "data": []},
-                          "style_dp": {"dims": [4096, 4096, 4096], "data": []}});
-        assert!(
-            store.import(&custom, "Huge", &huge, false).is_err(),
-            "untrusted dims must not allocate"
-        );
-        let p = store
-            .import(&custom, "Mine", &style_json(3), false)
-            .unwrap();
-        assert!(
-            store
-                .import(&custom, "Mine", &style_json(3), false)
-                .is_err(),
-            "exists"
-        );
-        assert!(store.import(&custom, "Mine", &style_json(3), true).is_ok());
-        for other_case in ["mine", "m1"] {
-            assert!(
-                store
-                    .import(&custom, other_case, &style_json(3), true)
-                    .is_err(),
-                "{other_case}: same file on case-insensitive filesystems"
-            );
-        }
-
-        std::fs::write(custom.join("Odd.json"), style_json(4).to_string()).unwrap();
-        let reloaded = StyleStore::load(&dir, &custom).unwrap();
-        assert_eq!(reloaded.len(), 2, "Odd skipped: dims differ from M1");
-        assert_eq!(
-            reloaded.list()[1],
-            ("Mine".into(), StyleKind::Custom, Some(p.clone()))
-        );
-
-        assert!(reloaded.remove("M1").is_err(), "builtin protected");
-        assert!(reloaded.remove("Nope").is_err());
-        reloaded.remove("Mine").unwrap();
-        assert!(!p.exists() && reloaded.get("Mine").is_none());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-}
+mod tests;

@@ -1,11 +1,14 @@
 //! Studio API (`/api/*`; documented by the `#[utoipa::path]` annotations, `GET /openapi.json`).
+pub(super) mod default_lang;
 mod files;
 mod jobs;
 mod rules;
+mod settings;
 
 pub use files::*;
 pub use jobs::*;
 pub use rules::*;
+pub use settings::*;
 
 use std::convert::Infallible;
 
@@ -22,7 +25,7 @@ use super::error::{ApiError, BadRequest, ServerError, Unavailable};
 use super::v1::{Synthesized, TtsRequest, engine_status, synthesize};
 use super::{AppState, Binary};
 use crate::documents::{JobEvent, JobSettings, check_settings};
-use crate::preprocess::{self, LANGS};
+use crate::preprocess;
 use crate::scheduler::Priority;
 
 pub const TAG: &str = "Studio";
@@ -38,9 +41,9 @@ type ApiResult<T> = Result<T, ApiError>;
     "repository": "https://github.com/gatisr/tonic-studio"
 }))]
 pub struct StudioConfig {
-    /// `DEFAULT_LANG`.
+    /// The `default_lang` setting, else `DEFAULT_LANG`.
     default_lang: String,
-    /// `DEFAULT_VOICE`.
+    /// The `default_voice` setting, else `DEFAULT_VOICE`, else the first voice.
     default_voice: String,
     /// `DEFAULT_STEPS`.
     default_steps: u32,
@@ -49,7 +52,7 @@ pub struct StudioConfig {
     /// `DEFAULT_THROTTLE_MS`.
     default_throttle_ms: u64,
     /// Supported language codes; `na` = language-neutral.
-    langs: &'static [&'static str],
+    langs: Vec<String>,
     /// `loading`, `ok` or `error` (as `GET /v1/health`).
     engine_status: &'static str,
     /// Why the engine failed to load (only when `engine_status` is `error`).
@@ -68,14 +71,21 @@ pub struct StudioConfig {
 pub async fn config(State(st): State<AppState>) -> Json<StudioConfig> {
     let c = &st.config;
     Json(StudioConfig {
-        default_lang: c.default_lang.clone(),
-        default_voice: c.default_voice.clone(),
+        default_lang: st.default_lang(),
+        default_voice: st.default_voice(),
         default_steps: c.default_steps,
         default_speed: c.default_speed,
         default_throttle_ms: c.default_throttle_ms,
-        langs: LANGS,
+        langs: st
+            .engines
+            .primary()
+            .spec()
+            .languages
+            .iter()
+            .map(|(c, _)| c.clone())
+            .collect(),
         engine_status: engine_status(&st),
-        engine_error: match st.scheduler.status() {
+        engine_error: match st.engines.primary().status() {
             crate::scheduler::EngineStatus::Failed(m) => Some(m),
             _ => None,
         },
@@ -116,7 +126,7 @@ pub async fn preview(
     Json(r): Json<PreviewRequest>,
 ) -> ApiResult<Synthesized> {
     let c = &st.config;
-    let lang = r.lang.unwrap_or_else(|| c.default_lang.clone());
+    let lang = r.lang.unwrap_or_else(|| st.default_lang());
     let text = r
         .text
         .filter(|t| !t.trim().is_empty())
@@ -127,8 +137,9 @@ pub async fn preview(
             ))
         })?;
     // Same limits as document jobs (it previews their settings), not the wider `/v1` ones.
+    let voice = nonempty(r.voice).unwrap_or_else(|| st.default_voice());
     let (steps, speed) = (
-        r.steps.unwrap_or(c.default_steps),
+        super::v1_limits::studio_steps(&st, &voice, r.steps),
         r.speed.unwrap_or(c.default_speed),
     );
     check_settings(&JobSettings {
@@ -138,7 +149,7 @@ pub async fn preview(
     })?;
     let req = TtsRequest {
         text,
-        voice: Some(nonempty(r.voice).unwrap_or_else(|| c.default_voice.clone())),
+        voice: Some(voice),
         lang: Some(lang),
         steps: Some(steps),
         speed: Some(speed),
@@ -146,49 +157,6 @@ pub async fn preview(
         ..Default::default()
     };
     synthesize(&st, Priority::Preview, req).await
-}
-
-/// Studio settings (persisted).
-#[derive(Debug, Serialize, ToSchema)]
-pub struct Settings {
-    /// "API first": `/v1` requests (Home Assistant etc.) go ahead of document chunks — they wait
-    /// at most for the chunk being generated. `false`: they wait while a document is converting
-    /// (announcements may time out during long conversions). Default `true`.
-    api_priority: bool,
-}
-
-/// Fields to change; omitted fields stay as they are.
-#[derive(Debug, Deserialize, ToSchema)]
-#[schema(example = json!({"api_priority": false}))]
-pub struct SettingsPatch {
-    api_priority: Option<bool>,
-}
-
-fn settings(st: &AppState) -> Settings {
-    Settings {
-        api_priority: st.jobs.api_priority(),
-    }
-}
-
-/// Studio settings
-#[utoipa::path(get, path = "/api/settings", tag = TAG, responses((status = 200, body = Settings)))]
-pub async fn get_settings(State(st): State<AppState>) -> Json<Settings> {
-    Json(settings(&st))
-}
-
-/// Change Studio settings
-#[utoipa::path(patch, path = "/api/settings", tag = TAG, request_body = SettingsPatch, responses(
-    (status = 200, description = "The updated settings.", body = Settings), BadRequest, ServerError,
-))]
-pub async fn patch_settings(
-    State(st): State<AppState>,
-    Json(p): Json<SettingsPatch>,
-) -> ApiResult<Json<Settings>> {
-    if let Some(on) = p.api_priority {
-        st.jobs.set_api_priority(on)?;
-        tracing::info!("API priority {}", if on { "on" } else { "off" });
-    }
-    Ok(Json(settings(&st)))
 }
 
 fn nonempty(s: Option<String>) -> Option<String> {

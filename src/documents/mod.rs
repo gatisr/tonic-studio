@@ -2,22 +2,24 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Config, MAX_THROTTLE_MS, SPEED_RANGE, STEPS_RANGE};
+use crate::config::Config;
 use crate::db::{ChapterRow, Db, JobStatus, NewJob};
+use crate::engines::Engines;
 use crate::input::Book;
-use crate::scheduler::Scheduler;
-use crate::styles::StyleStore;
-use crate::{audio, chunker, preprocess};
+pub use settings::check_settings;
 use worker::drop_chunk_files;
 
 mod files;
+mod rest;
+mod settings;
+mod split;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -32,6 +34,9 @@ pub enum JobError {
     /// Bad input or action not allowed in the current state (API maps to 400).
     #[error("{0}")]
     Invalid(String),
+    /// The voice's engine is turned off (API maps to 400 `engine_disabled`).
+    #[error("{0}")]
+    EngineDisabled(String),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -155,6 +160,7 @@ pub enum JobEvent {
 /// The job the worker currently owns + its run-session stats.
 struct Active {
     id: String,
+    voice: String,
     token: CancellationToken,
     current: Option<(i64, String)>,
     started: Instant,
@@ -167,10 +173,6 @@ struct Active {
 const MAX_CHUNK_CHARS: usize = 1000;
 /// Synthesis attempts per chunk before the job pauses with `paused_error`.
 const MAX_ATTEMPTS: usize = 3;
-/// Longest document (characters to speak): ~5x a very long novel. Bounds memory and the
-/// single DB transaction that stores its chunks, during which other requests wait.
-const MAX_DOC_CHARS: usize = 20_000_000;
-
 use JobStatus::*;
 const RESUMABLE: [JobStatus; 3] = [Paused, PausedError, Failed];
 const ALL: [JobStatus; 8] = [
@@ -186,8 +188,7 @@ const ALL: [JobStatus; 8] = [
 
 pub struct JobManager {
     pub db: Db,
-    pub scheduler: Scheduler,
-    pub styles: Arc<StyleStore>,
+    pub engines: Engines,
     pub config: Arc<Config>,
     /// Sleep after the 1st / 2nd failed attempt of a chunk.
     backoff: [Duration; MAX_ATTEMPTS - 1],
@@ -199,6 +200,8 @@ pub struct JobManager {
     emit_lock: Mutex<()>,
     /// Cached `api_priority` setting: read on every `/v1` request, so it must not wait on the DB.
     api_priority: AtomicBool,
+    /// Cached `default_voice` setting (empty = unset), for the same reason.
+    default_voice: Mutex<String>,
 }
 
 fn job_dir(cfg: &Config, id: &str) -> PathBuf {
@@ -215,45 +218,17 @@ fn not_allowed(status: JobStatus) -> JobError {
     JobError::Invalid(format!("not allowed while the job is {}", status.as_str()))
 }
 
-pub fn check_settings(s: &JobSettings) -> Result<(), JobError> {
-    if s.throttle_ms.is_some_and(|t| t > MAX_THROTTLE_MS) {
-        return Err(JobError::Invalid(format!(
-            "throttle_ms must be at most {MAX_THROTTLE_MS}"
-        )));
-    }
-    if s.steps.is_some_and(|v| !STEPS_RANGE.contains(&v)) {
-        return Err(JobError::Invalid(format!(
-            "steps must be between {} and {}",
-            STEPS_RANGE.start(),
-            STEPS_RANGE.end()
-        )));
-    }
-    if s.speed.is_some_and(|v| !SPEED_RANGE.contains(&v)) {
-        return Err(JobError::Invalid(format!(
-            "speed must be between {} and {}",
-            SPEED_RANGE.start(),
-            SPEED_RANGE.end()
-        )));
-    }
-    Ok(())
-}
-
 impl JobManager {
-    pub fn new(
-        db: Db,
-        scheduler: Scheduler,
-        styles: Arc<StyleStore>,
-        config: Arc<Config>,
-    ) -> Arc<Self> {
+    pub fn new(db: Db, engines: Engines, config: Arc<Config>) -> Arc<Self> {
         let api_priority = db
             .setting("api_priority")
             .ok()
             .flatten()
             .is_none_or(|v| v != "false");
+        let default_voice = settings::stored_default_voice(&db);
         Arc::new(Self {
             db,
-            scheduler,
-            styles,
+            engines,
             config,
             backoff: [Duration::from_secs(1), Duration::from_secs(3)],
             events: broadcast::channel(256).0,
@@ -261,6 +236,7 @@ impl JobManager {
             active: Mutex::new(None),
             emit_lock: Mutex::new(()),
             api_priority: AtomicBool::new(api_priority),
+            default_voice: Mutex::new(default_voice),
         })
     }
 
@@ -275,22 +251,10 @@ impl JobManager {
         Ok(())
     }
 
-    /// Studio switch "API first" (default on): `/v1` requests go ahead of document chunks.
-    /// Off: they wait while a document is converting. Persisted in the `settings` table.
-    pub fn api_priority(&self) -> bool {
-        self.api_priority.load(Ordering::Relaxed)
-    }
-
-    pub fn set_api_priority(&self, on: bool) -> Result<(), JobError> {
-        self.db
-            .set_setting("api_priority", if on { "true" } else { "false" })?;
-        self.api_priority.store(on, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// Id of the document the worker is converting (or merging).
-    pub fn converting(&self) -> Option<String> {
-        self.active().as_ref().map(|a| a.id.clone())
+    /// Id and voice of the document the worker is converting (or merging).
+    pub fn converting(&self) -> Option<(String, String)> {
+        let a = self.active();
+        a.as_ref().map(|a| (a.id.clone(), a.voice.clone()))
     }
 
     /// Crash recovery (db.recover_on_startup) + spawn the background worker task.
@@ -314,12 +278,32 @@ impl JobManager {
         self.events.subscribe()
     }
 
+    /// The enabled engine of `voice`; 400 `engine_disabled` when only a turned-off one has it.
+    fn voice_engine(&self, voice: &str) -> Result<&crate::scheduler::Scheduler, JobError> {
+        if let Some((engine, _)) = self.engines.for_voice(voice) {
+            return Ok(engine);
+        }
+        let owner = self.engines.of(voice);
+        Err(if owner.voices().get(voice).is_some() {
+            JobError::EngineDisabled(crate::engines::turned_off(owner.spec().display))
+        } else {
+            JobError::Invalid(format!("unknown voice '{voice}'"))
+        })
+    }
+
+    /// 400 `engine_disabled` when `id`'s voice belongs to a turned-off engine only.
+    fn ensure_engine_on(&self, id: &str) -> Result<(), JobError> {
+        match self.voice_engine(&self.job(id)?.voice) {
+            Err(e @ JobError::EngineDisabled(_)) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     pub fn create(&self, book: Book, opts: JobOptions) -> Result<JobView, JobError> {
         let invalid = |m: &str| Err(JobError::Invalid(m.into()));
-        if self.styles.get(&opts.voice).is_none() {
-            return invalid(&format!("unknown voice '{}'", opts.voice));
-        }
-        if !preprocess::is_supported_lang(&opts.lang) {
+        let engine = self.voice_engine(&opts.voice)?;
+        let spec = engine.spec();
+        if !spec.supports_lang(&opts.lang) {
             return invalid(&format!("unsupported language '{}'", opts.lang));
         }
         check_settings(&JobSettings {
@@ -327,19 +311,9 @@ impl JobManager {
             steps: Some(opts.steps),
             speed: Some(opts.speed),
         })?;
-        if !audio::BITRATES.contains(&opts.bitrate_kbps) {
-            return invalid(&format!(
-                "bitrate_kbps must be one of {:?}",
-                audio::BITRATES
-            ));
-        }
-        let chars: usize = book.chapters.iter().map(|c| c.text.chars().count()).sum();
-        if chars > MAX_DOC_CHARS {
-            return invalid(&format!(
-                "the document has {chars} characters; the limit is {MAX_DOC_CHARS}"
-            ));
-        }
-        let chunks = chunker::chunk_book(&book, &opts.lang);
+        split::check_size(&book, opts.bitrate_kbps)?;
+        let max_chars = *spec.chunk_chars.end();
+        let chunks = split::chunk_book(&book, &opts.lang, max_chars);
         if chunks.is_empty() {
             return invalid("the book contains no text");
         }
@@ -348,7 +322,7 @@ impl JobManager {
             author: book.author,
             voice: opts.voice,
             lang: opts.lang,
-            steps: opts.steps,
+            steps: spec.steps.clamp(opts.steps),
             speed: opts.speed,
             bitrate_kbps: opts.bitrate_kbps,
             throttle_ms: opts.throttle_ms,
@@ -390,6 +364,7 @@ impl JobManager {
         if !allowed.contains(&status) {
             return Err(not_allowed(status));
         }
+        self.ensure_engine_on(id)?;
         self.update_settings(id, settings)?;
         self.transition(id, allowed, Queued)?;
         self.wake.notify_one();
@@ -410,11 +385,17 @@ impl JobManager {
 
     pub fn update_settings(&self, id: &str, s: JobSettings) -> Result<JobView, JobError> {
         check_settings(&s)?;
-        if self.job(id)?.status == Cancelled {
+        let job = self.job(id)?;
+        if job.status == Cancelled {
             return Err(JobError::Invalid("job is cancelled".into()));
         }
-        self.db
-            .update_job_settings(id, s.throttle_ms, s.steps, s.speed)?;
+        self.db.update_job_settings(
+            id,
+            s.throttle_ms,
+            s.steps
+                .map(|v| self.engines.of(&job.voice).spec().steps.clamp(v)),
+            s.speed,
+        )?;
         self.emit(id);
         self.get(id)
     }
@@ -476,9 +457,17 @@ impl JobManager {
         if text.is_empty() {
             return Err(JobError::Invalid("chunk text must not be empty".into()));
         }
-        if text.chars().count() > MAX_CHUNK_CHARS {
+        self.ensure_engine_on(id)?;
+        let engine_max = *self
+            .engines
+            .of(&self.job(id)?.voice)
+            .spec()
+            .chunk_chars
+            .end();
+        let max = MAX_CHUNK_CHARS.min(engine_max);
+        if text.chars().count() > max {
             return Err(JobError::Invalid(format!(
-                "chunk text must be at most {MAX_CHUNK_CHARS} characters"
+                "chunk text must be at most {max} characters"
             )));
         }
         self.change_chunk(id, idx, |db| db.edit_chunk_text(id, idx, text))?;
@@ -486,6 +475,7 @@ impl JobManager {
     }
 
     pub async fn skip_chunk(&self, id: &str, idx: i64) -> Result<JobView, JobError> {
+        self.ensure_engine_on(id)?;
         self.change_chunk(id, idx, |db| db.mark_chunk_skipped(id, idx))?;
         self.resume(id, JobSettings::default()).await
     }

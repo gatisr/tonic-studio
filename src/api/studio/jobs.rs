@@ -178,7 +178,7 @@ fn field_num<T: FromStr>(f: &HashMap<String, String>, key: &str) -> ApiResult<Op
 )]
 pub async fn create_job(State(st): State<AppState>, req: Request) -> ApiResult<Response> {
     let (book, c) = if is_multipart(&req) {
-        let mut form = read_form(req).await?;
+        let mut form = read_form(req, "file").await?;
         let f = &form.fields;
         let c = CreateJob {
             steps: field_num(f, "steps")?,
@@ -206,14 +206,14 @@ pub async fn create_job(State(st): State<AppState>, req: Request) -> ApiResult<R
     } else {
         (None, json_body::<CreateJob>(req).await?)
     };
-    let cfg = &st.config;
+    let voice = nonempty(c.voice.clone()).unwrap_or_else(|| st.default_voice());
     let opts = JobOptions {
-        voice: nonempty(c.voice.clone()).unwrap_or_else(|| cfg.default_voice.clone()),
-        lang: nonempty(c.lang.clone()).unwrap_or_else(|| cfg.default_lang.clone()),
-        steps: c.steps.unwrap_or(cfg.default_steps),
-        speed: c.speed.unwrap_or(cfg.default_speed),
+        steps: super::super::v1_limits::studio_steps(&st, &voice, c.steps),
+        voice,
+        lang: nonempty(c.lang.clone()).unwrap_or_else(|| st.default_lang()),
+        speed: c.speed.unwrap_or(st.config.default_speed),
         bitrate_kbps: c.bitrate_kbps.unwrap_or(96),
-        throttle_ms: c.throttle_ms.unwrap_or(cfg.default_throttle_ms),
+        throttle_ms: c.throttle_ms.unwrap_or(st.config.default_throttle_ms),
     };
     // Chunking + inserting a long book takes a while: keep it off the async workers.
     let jobs = st.jobs.clone();
@@ -288,7 +288,7 @@ pub struct ParsedChapter {
     responses((status = 200, body = ParsedDocument), BadRequest, PayloadTooLarge, ServerError),
 )]
 pub async fn parse(req: Request) -> ApiResult<Json<ParsedDocument>> {
-    let form = read_form(req).await?;
+    let form = read_form(req, "file").await?;
     let (name, bytes) = form
         .file
         .ok_or_else(|| ApiError::bad_request("missing 'file' field"))?;

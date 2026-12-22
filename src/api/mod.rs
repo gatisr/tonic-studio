@@ -1,13 +1,27 @@
 //! HTTP server: `/v1/*` (drop-in supertonic serve) + `/api/*` (studio) + `/` UI.
 pub mod activity;
+pub mod default_voice;
+pub mod engine;
 pub mod error;
+pub mod model;
+mod model_enable;
+mod model_store;
+mod routes_ext;
+mod serve;
+pub mod stats;
 pub mod studio;
+mod style_mix;
+pub mod transcribe;
 pub mod v1;
+mod v1_limits;
+mod v1_styles;
+pub mod voices;
+mod voices_form;
+pub use serve::{serve, serve_with};
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::Context;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
@@ -23,22 +37,24 @@ use utoipa_axum::router::{OpenApiRouter, UtoipaMethodRouterExt};
 use utoipa_axum::routes;
 
 use crate::config::Config;
-use crate::db::Db;
 use crate::documents::JobManager;
-use crate::engine::{OnnxBackend, SynthBackend};
-use crate::scheduler::Scheduler;
+use crate::engines::Engines;
 use crate::styles::StyleStore;
+use crate::voices::store::ClonedStore;
 use error::ApiError;
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
     pub styles: Arc<StyleStore>,
-    pub scheduler: Scheduler,
+    /// One store per cloning engine, in server order.
+    pub cloned: Vec<Arc<ClonedStore>>,
+    pub engines: Engines,
     pub jobs: Arc<JobManager>,
     /// Cancelled on shutdown so long-lived SSE streams end and graceful shutdown completes.
     pub shutdown: CancellationToken,
     pub activity: Arc<activity::ActivityLog>,
+    pub started: std::time::Instant,
 }
 
 const MB: usize = 1024 * 1024;
@@ -90,8 +106,8 @@ pub fn router(state: AppState) -> Router {
     let upload = DefaultBodyLimit::max(200 * MB);
     let (api, spec) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(v1::health))
-        .routes(routes!(v1::styles))
-        .routes(routes!(v1::import_style).layer(DefaultBodyLimit::max(10 * MB)))
+        .routes(routes!(v1_styles::styles))
+        .routes(routes!(v1_styles::import_style).layer(DefaultBodyLimit::max(10 * MB)))
         .routes(routes!(v1::tts))
         .routes(routes!(v1::speech))
         .routes(routes!(v1::batch))
@@ -118,7 +134,6 @@ pub fn router(state: AppState) -> Router {
         .routes(routes!(activity::list))
         .routes(routes!(studio::list_files))
         .routes(routes!(studio::download_file, studio::delete_file))
-        .routes(routes!(studio::delete_voice))
         .routes(routes!(studio::move_to_front))
         .routes(routes!(studio::get_settings, studio::patch_settings))
         .routes(routes!(
@@ -127,6 +142,7 @@ pub fn router(state: AppState) -> Router {
             studio::delete_normalizers
         ))
         .routes(routes!(studio::test_normalizers))
+        .merge(routes_ext::routes())
         .layer(middleware::map_response(error::envelope))
         .split_for_parts();
     api.route(
@@ -252,7 +268,7 @@ pub(crate) struct Form {
     pub file: Option<(String, Bytes)>,
 }
 
-pub(crate) async fn read_form(req: Request) -> Result<Form, ApiError> {
+pub(crate) async fn read_form(req: Request, file_field: &str) -> Result<Form, ApiError> {
     let mut mp = Multipart::from_request(req, &())
         .await
         .map_err(|e| ApiError::rejection(e.status(), e.body_text()))?;
@@ -265,7 +281,7 @@ pub(crate) async fn read_form(req: Request) -> Result<Form, ApiError> {
     };
     while let Some(field) = mp.next_field().await.map_err(mp_err)? {
         let name = field.name().unwrap_or_default().to_string();
-        if name == "file" {
+        if name == file_field {
             let file_name = field.file_name().unwrap_or("upload").to_string();
             form.file = Some((file_name, field.bytes().await.map_err(mp_err)?));
         } else {
@@ -274,106 +290,6 @@ pub(crate) async fn read_form(req: Request) -> Result<Form, ApiError> {
         }
     }
     Ok(form)
-}
-
-/// Wire everything: data dirs, DB, style store, scheduler (loader = ensure_models +
-/// styles.reload + OnnxBackend::load), job manager, then serve.
-pub async fn serve(config: Config) -> anyhow::Result<()> {
-    serve_with(config, |cfg| {
-        Ok(Box::new(OnnxBackend::load(
-            &cfg.models_dir,
-            cfg.ort_threads,
-        )?))
-    })
-    .await
-}
-
-/// [`serve`] with another synthesis backend (e.g. a CoreML one). `load_backend` runs on
-/// the inference thread after the models are downloaded.
-pub async fn serve_with<F>(config: Config, load_backend: F) -> anyhow::Result<()>
-where
-    F: FnOnce(&Config) -> anyhow::Result<Box<dyn SynthBackend>> + Send + 'static,
-{
-    let config = Arc::new(config);
-    let custom_dir = config.custom_styles_dir();
-    for dir in [&config.data_dir, &config.output_dir, &custom_dir] {
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    }
-    crate::preprocess::load_rules(&config.data_dir);
-    let db = Db::open(config.data_dir.join("studio.db"))?;
-    // Builtins may not exist yet (first-run download); the loader reloads them.
-    let styles = Arc::new(
-        StyleStore::load(&config.models_dir, &custom_dir).unwrap_or_else(|e| {
-            tracing::warn!("styles not loaded yet: {e:#}");
-            StyleStore::default()
-        }),
-    );
-    let (cfg, st, rt) = (
-        config.clone(),
-        styles.clone(),
-        tokio::runtime::Handle::current(),
-    );
-    let scheduler = Scheduler::spawn(styles.clone(), move || {
-        // Checks every file (not just one marker), so an interrupted first download resumes.
-        rt.block_on(crate::download::ensure_models(
-            &cfg.models_dir,
-            cfg.model_url.as_deref(),
-        ))?;
-        st.reload(&cfg.models_dir, &cfg.custom_styles_dir())?;
-        if st.get(&cfg.default_voice).is_none() {
-            tracing::warn!(
-                "DEFAULT_VOICE={:?} is not a loaded voice (names are case-sensitive)",
-                cfg.default_voice
-            );
-        }
-        let backend = load_backend(&cfg)?;
-        tracing::info!("engine ready ({} voices)", st.len());
-        Ok(backend)
-    });
-    let jobs = JobManager::new(db, scheduler.clone(), styles.clone(), config.clone());
-    jobs.start()?;
-    let shutdown = CancellationToken::new();
-    let state = AppState {
-        config: config.clone(),
-        styles,
-        scheduler,
-        jobs,
-        shutdown: shutdown.clone(),
-        activity: Default::default(),
-    };
-    let listener = tokio::net::TcpListener::bind((config.host.as_str(), config.port))
-        .await
-        .with_context(|| format!("bind {}:{}", config.host, config.port))?;
-    tracing::info!("listening on http://{}", listener.local_addr()?);
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            tracing::info!("shutting down");
-            shutdown.cancel();
-        })
-        .await?;
-    Ok(())
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let term = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(_) => std::future::pending().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = term => {},
-    }
 }
 
 #[cfg(test)]

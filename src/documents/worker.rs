@@ -10,6 +10,7 @@ use futures::FutureExt;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
+use super::rest::Rest;
 use super::{Active, JobManager, MAX_ATTEMPTS, chunk_path, job_dir};
 use crate::audio;
 use crate::config::Config;
@@ -109,6 +110,7 @@ impl JobManager {
         let token = CancellationToken::new();
         *active = Some(Active {
             id: job.id.clone(),
+            voice: job.voice.clone(),
             token: token.clone(),
             current: None,
             started: Instant::now(),
@@ -152,7 +154,8 @@ impl JobManager {
     }
 
     async fn run_job(&self, id: &str, token: &CancellationToken) -> anyhow::Result<()> {
-        let mut first = true;
+        let engine = self.engines.of(&self.job(id)?.voice);
+        let (mut first, _hold) = (true, engine.hold()); // keep the model loaded between chunks
         loop {
             let t0 = Instant::now();
             // Re-read every chunk so PATCHed steps/speed/throttle apply live.
@@ -171,19 +174,12 @@ impl JobManager {
             let job = if std::mem::take(&mut first) {
                 job
             } else {
-                // Rest between chunks only, not after the last one. Re-read every second, so a
-                // PATCHed pause (e.g. 60 s → Turbo) and other settings apply to this chunk.
-                let rest = Instant::now();
-                loop {
-                    let job = self.db.get_job(id)?.context("job vanished")?;
-                    let left =
-                        Duration::from_millis(job.throttle_ms).saturating_sub(rest.elapsed());
-                    if left.is_zero() {
-                        break job;
-                    }
-                    tokio::select! {
-                        _ = token.cancelled() => return Ok(()),
-                        _ = sleep(left.min(Duration::from_secs(1))) => {}
+                match self.rest(id, token, engine).await? {
+                    Rest::Done(job) => *job,
+                    Rest::Cancelled => return Ok(()),
+                    Rest::Off(msg) => {
+                        self.set_status_live(token, id, PausedError, Some(&msg), None);
+                        return Ok(());
                     }
                 }
             };
@@ -210,9 +206,8 @@ impl JobManager {
                 }
             };
 
-            let sr = self.scheduler.sample_rate();
             let path = chunk_path(&self.config, id, idx);
-            let (kbps, pause) = (job.bitrate_kbps, chunk.pause_after_ms);
+            let (sr, kbps, pause) = (engine.sample_rate(), job.bitrate_kbps, chunk.pause_after_ms);
             let duration_ms = tokio::task::spawn_blocking(move || -> anyhow::Result<i64> {
                 let mut samples = samples;
                 samples.extend(audio::silence(pause, sr));
@@ -242,7 +237,6 @@ impl JobManager {
                 a.audio_ms += duration_ms;
             }
             self.emit(id);
-
             // A document moved to the front takes over between chunks (never mid-chunk);
             // this one goes back to the queue and continues afterwards.
             if let Some(next) = self.db.queue()?.first()
@@ -256,7 +250,6 @@ impl JobManager {
                 }
                 return Ok(());
             }
-
             if let Some(a) = self.active().as_mut() {
                 a.recent.push_back(t0.elapsed());
                 if a.recent.len() > 10 {
@@ -274,8 +267,8 @@ impl JobManager {
         text: &str,
         token: &CancellationToken,
     ) -> Result<(Vec<f32>, Instant), Stop> {
+        let (engine, mut failures) = (self.engines.of(&job.voice), 0);
         let limit = Duration::from_secs(self.config.chunk_timeout_secs);
-        let mut failures = 0;
         loop {
             let req = SynthJob {
                 chunks: vec![text.to_string()],
@@ -286,9 +279,7 @@ impl JobManager {
                 silence_s: 0.0,
             };
             let started = Instant::now();
-            let synth =
-                self.scheduler
-                    .synth_timed(Priority::Document, req, token.child_token(), limit);
+            let synth = engine.synth_timed(Priority::Document, req, token.child_token(), limit);
             let res = tokio::select! {
                 biased;
                 _ = token.cancelled() => return Err(Stop::Cancelled),
@@ -296,11 +287,12 @@ impl JobManager {
             };
             let (msg, wait) = match res {
                 Ok(samples) => return Ok((samples, started)),
+                Err(SynthError::EngineDisabled(m)) => return Err(Stop::Failed(m)),
                 Err(SynthError::NotReady) => (None, Duration::from_secs(2)),
                 // The engine itself failed to load: not this chunk's fault, so don't count it
-                // (the banner shows the engine error; a restart recovers the job).
+                // (the banner shows the engine error; the next load may succeed).
                 Err(SynthError::Backend(_))
-                    if matches!(self.scheduler.status(), EngineStatus::Failed(_)) =>
+                    if matches!(engine.status(), EngineStatus::Failed(_)) =>
                 {
                     (None, Duration::from_secs(10))
                 }

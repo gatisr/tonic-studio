@@ -1,12 +1,12 @@
-import { $, api, esc, fmtBytes, fmtDur, fmtMs, fmtSpeed, store } from './core.js';
+import { $, api, isLocked, unexpected, esc, fmtBytes, fmtDur, fmtMs, fmtSpeed, patch, setText, store } from './core.js';
 import { loadConfig } from './status.js';
 import { THROTTLE_PRESETS, throttleOptions } from './form.js';
 import { loadFiles } from './files.js';
 import { chunkTimers, chunksChanged, patchChunks, refreshChunks, refreshSoon } from './textview.js';
 import { view } from './router.js';
+import { jobMeta, syncThrottle } from './job-meta.js';
 import { closePlayer, handOver, openPlayer, player, posKey, setSub, updateChapters, waitingText } from './player.js';
 
-// ---------- jobs ----------
 export const jobs = new Map();
 export const confirming = new Set(); // job ids showing the inline delete confirmation
 const statusLabel = (j) => (j.can_continue ? 'partial' : j.status === 'paused_error' ? 'needs attention' : j.status);
@@ -26,7 +26,7 @@ function canMoveFront(j) {
   if (j.status === 'running') return [...jobs.values()].some((o) => o.id !== j.id && o.status === 'queued');
   return false;
 }
-export const livePos = (id) => { try { return JSON.parse(store.get(liveKey(id))); } catch { return null; } };
+export const livePos = (id) => { try { return JSON.parse(store.get(liveKey(id))); } catch (e) { unexpected(e); return null; } };
 
 function liveHtml(j) {
   const pct = Math.max(0, Math.min(100, j.percent || 0));
@@ -75,8 +75,8 @@ function controlsHtml(j) {
   }
   if (j.has_output) {
     out.push(b('play', j.can_continue ? '▶ Play partial' : '▶ Play', finished(j) ? 'primary' : ''),
-      `<a class="btn" href="api/jobs/${encodeURIComponent(j.id)}/download" download>Download ${j.can_continue ? 'partial ' : ''}MP3</a>`,
-      `<a class="btn" href="api/jobs/${encodeURIComponent(j.id)}/download/chapters.zip" download>${j.can_continue ? 'Partial chapters' : 'Chapters'} ZIP</a>`);
+      `<a class="btn" data-action="download" href="api/jobs/${encodeURIComponent(j.id)}/download" download>Download ${j.can_continue ? 'partial ' : ''}MP3</a>`,
+      `<a class="btn" data-action="chapters" href="api/jobs/${encodeURIComponent(j.id)}/download/chapters.zip" download>${j.can_continue ? 'Partial chapters' : 'Chapters'} ZIP</a>`);
   }
   if (j.output_file) out.push(`<span class="file-info muted small" title="MP3 file in the output folder (see Files)">📄 ${esc(j.output_file)}${j.output_bytes != null ? ` · ${fmtBytes(j.output_bytes)}` : ''}</span>`);
   else if (j.status === 'completed' && !j.can_continue) out.push('<span class="file-info muted small">The MP3 file was deleted.</span>');
@@ -99,7 +99,7 @@ const listenLabel = (id) => { const p = livePos(id); return p?.chunk_idx > 0 ? `
 
 // Controls are only re-rendered when something they depend on changes, so a half-edited
 // textarea or open <select> survives the per-chunk SSE updates; the Listen label is patched in place.
-const controlsKey = (j) => [j.status, j.throttle_ms, j.has_output, j.output_file, j.output_bytes, j.can_continue, j.error_chunk_idx, j.error_message, j.done_chunks > 0, j.total_chunks > 0,
+const controlsKey = (j) => [j.status, j.has_output, j.output_file, j.output_bytes, j.can_continue, j.error_chunk_idx, j.error_message, j.done_chunks > 0, j.total_chunks > 0,
   canMoveFront(j), confirming.has(j.id)].join('|');
 
 export function renderJob(j) {
@@ -112,28 +112,23 @@ export function renderJob(j) {
   }
   el.className = `job ${j.status}`;
   $('h3', el).textContent = j.title;
-  $('.meta', el).textContent = [j.author, `voice ${j.voice}`, j.lang, `${j.bitrate_kbps} kbps`].filter(Boolean).join(' · ');
+  $('.meta', el).textContent = jobMeta(j);
   const badge = $('.badge', el);
   badge.className = `badge ${j.can_continue ? 'partial' : j.status}`;
   badge.textContent = statusLabel(j) + (j.can_continue ? ` · ${j.done_chunks}/${j.total_chunks}` : '');
-  const live = liveHtml(j);
-  if (el.liveHtml !== live) { el.liveHtml = live; $('.live', el).innerHTML = live; }
-  $('.act-error', el).textContent = actionErrors.get(j.id) || '';
-  const key = controlsKey(j);
-  if (el.dataset.key !== key) {
+  patch($('.live', el), liveHtml(j));
+  setText($('.act-error', el), actionErrors.get(j.id) || '');
+  const key = controlsKey(j), controls = $('.controls', el); if (el.dataset.key !== key && !isLocked(controls, () => jobs.has(j.id) && renderJob(jobs.get(j.id)))) { // a locked card action is in flight: the controls are redrawn when it ends (S1)
     el.dataset.key = key;
-    const controls = $('.controls', el), focused = controls.contains(document.activeElement) && document.activeElement.dataset.action;
-    const old = $('textarea', controls); // a half-edited stuck chunk survives re-renders of the same chunk
-    const typing = old === document.activeElement && [old.selectionStart, old.selectionEnd, old.scrollTop];
-    controls.innerHTML = controlsHtml(j);
-    const ta = $('textarea', controls);
-    if (old && ta && ta.defaultValue === old.defaultValue) {
-      ta.value = old.value;
-      if (typing) { ta.focus(); ta.setSelectionRange(typing[0], typing[1]); ta.scrollTop = typing[2]; }
-    }
-    // Keep keyboard users in place (Pause → Resume: the card's first control).
-    if (focused) ($(`[data-action="${focused}"]`, controls) || $('button', controls))?.focus();
+    const focused = controls.contains(document.activeElement) && document.activeElement.dataset.action;
+    const old = $('textarea', controls), top = old?.scrollTop; // patch() keeps a half-edited stuck chunk (same chunk) and the caret
+    patch(controls, controlsHtml(j));
+    const thr = $('[data-action="throttle"]', controls); if (thr) $('[data-action="throttle-custom"]', controls).hidden = thr.value !== 'custom'; // a carried "Custom…" choice shows its field
+    if (top != null && $('textarea', controls)) $('textarea', controls).scrollTop = top;
+    // Keep keyboard users in place when the focused action is gone (Pause → Resume: the card's first control).
+    if (focused && !controls.contains(document.activeElement)) ($(`[data-action="${focused}"]`, controls) || $('button', controls))?.focus();
   }
+  syncThrottle(controls, j.throttle_ms);
   const listen = $('[data-action="listen"]', el), label = listenLabel(j.id);
   if (listen && listen.textContent !== label) listen.textContent = label;
   return el;
@@ -141,7 +136,7 @@ export function renderJob(j) {
 
 export function renderAll() {
   const list = $('#jobs');
-  const sorted = [...jobs.values()].sort((a, b) => b.created_at - a.created_at);
+  const sorted = [...jobs.values()].reverse().sort((a, b) => b.created_at - a.created_at);
   if (!sorted.length) { list.innerHTML = '<p class="muted empty">No documents yet.</p>'; return; }
   $('.empty', list)?.remove();
   sorted.forEach((j, i) => {
@@ -169,7 +164,7 @@ export function upsert(j, render = true) {
   }
   if (mine && player.live && finished(j)) handOver(j);
   else if (mine && player.live && player.waiting && $('#player-sub').textContent !== waitingText(j)) setSub(waitingText(j));
-  if (view === 'files' && (prev?.output_file !== j.output_file || prev?.output_bytes !== j.output_bytes)) loadFiles();
+  if (view === 'files' && (prev?.output_file !== j.output_file || prev?.output_bytes !== j.output_bytes)) loadFiles(true);
 }
 export function removeJob(id) {
   jobs.delete(id);
@@ -183,7 +178,7 @@ export function removeJob(id) {
   store.del(posKey(id));
   store.del(liveKey(id));
   renderAll();
-  if (view === 'files') loadFiles();
+  if (view === 'files') loadFiles(true);
 }
 
 export const jobUrl = (j, rest = '') => `api/jobs/${encodeURIComponent(j.id)}${rest}`;
@@ -195,7 +190,7 @@ let firstSnapshot = true;
 function applySnapshot(list) {
   const ids = new Set(list.map((j) => j.id));
   for (const id of [...jobs.keys()]) if (!ids.has(id)) removeJob(id);
-  for (const j of list) upsert(j, false);
+  for (const j of [...list].reverse()) upsert(j, false); // the server lists newest first: arrival order = age, so equal created_at sorts newest first (renderAll)
   renderAll();
   if (firstSnapshot) {
     firstSnapshot = false;
@@ -218,7 +213,7 @@ export function connectEvents() {
     // No snapshot yet (e.g. a proxy that buffers event streams): load the list once by plain GET.
     if (firstSnapshot) {
       api('api/jobs').then((r) => firstSnapshot && applySnapshot(r.jobs || []))
-        .catch(() => { $('#jobs').innerHTML = '<p class="muted empty">Can\'t load documents yet. Retrying…</p>'; });
+        .catch((err) => { unexpected(err); $('#jobs').innerHTML = '<p class="muted empty">Can\'t load documents yet. Retrying…</p>'; });
     }
     // EventSource retries network errors itself, but gives up after an HTTP error (e.g. a proxy 502).
     if (es.readyState === EventSource.CLOSED && !sseRetry) sseRetry = setTimeout(() => { sseRetry = null; connectEvents(); }, 3000);

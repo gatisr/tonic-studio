@@ -1,4 +1,4 @@
-import { $, api, esc, playOr, store } from './core.js';
+import { $, api, unexpected, esc, playOr, store } from './core.js';
 import { previewAudio } from './form.js';
 import { chunkData, jobUrl, jobs, liveKey, renderJob, upsert } from './jobs.js';
 import { chunkTimers, refreshChunks, renderText } from './textview.js';
@@ -18,7 +18,8 @@ export const setSub = (msg, announce = true) => {
 };
 // Live listener caught up with the conversion: say whether the next part is still coming.
 export const waitingText = (j) => (['queued', 'running', 'merging'].includes(j.status) ? 'Waiting for the next part…'
-  : j.status === 'paused' ? 'Conversion is paused; the next part follows when it resumes.' : `Conversion stopped${j.error_message ? `: ${j.error_message}` : '.'}`);
+  : j.status === 'paused' ? 'Conversion is paused; the next part follows when it resumes.'
+  : j.status === 'paused_error' ? `Conversion stopped at this part${j.error_message ? `: ${j.error_message}` : ''}. Fix, retry or skip it on the document card to continue.` : `Conversion stopped${j.error_message ? `: ${j.error_message}` : '.'}`);
 // Start of chunk `idx` in the merged MP3: chunk durations are frame-exact, so they add up.
 export const offsetMs = (chunks, idx) => chunks.reduce((s, c) => s + (c.chunk_idx < idx && c.status === 'done' ? c.duration_ms || 0 : 0), 0);
 
@@ -32,7 +33,9 @@ export function updateChapters(j) {
 
 function showPlayer(j, live) {
   savePos();
+  const prev = player.jobId;
   Object.assign(player, { jobId: j.id, live, waiting: false });
+  if (prev && prev !== j.id) renderText(prev); // the previous document's text drops its `playing` mark
   store.set('lastJob', j.id);
   $('#player-title').textContent = `${j.title}${j.author ? ` — ${j.author}` : ''}`;
   updateChapters(j);
@@ -66,7 +69,7 @@ export function startLive(j, idx, t) {
 export function playChunk(i, t = 0) {
   const j = jobs.get(player.jobId), chunks = chunkData.get(player.jobId) || [];
   let k = i;
-  while (chunks[k] && (chunks[k].status === 'skipped' || chunks[k].status === 'failed')) k++;
+  while (chunks[k]?.status === 'skipped') k++; // a failed part is waited on: once fixed it is played
   if (!chunks[k]) { player.waiting = false; return setSub('End of document.'); }
   player.idx = k;
   player.waiting = chunks[k].status !== 'done';
@@ -110,13 +113,14 @@ function savePos() {
   if (player.live) store.set(liveKey(player.jobId), JSON.stringify({ chunk_idx: player.idx, t: player.waiting ? 0 : Math.floor(audio.currentTime * 10) / 10 }));
   else if (audio.currentTime > 0) store.set(posKey(player.jobId), audio.currentTime.toFixed(1));
 }
-audio.addEventListener('ended', () => { if (player.live) playChunk(player.idx + 1); });
+// While waiting, idx is the awaited part and the audio is the old, finished one (a replay the user started): its end must not skip the awaited part.
+audio.addEventListener('ended', () => { if (player.live && !player.waiting) playChunk(player.idx + 1); });
 // A chunk file 404s once the final merge has deleted it: re-check the job and hand over to the merged file.
 audio.addEventListener('error', async () => {
   if (!player.jobId || player.waiting) return;
   if (!player.live) return setSub('Could not load this audio.');
   const id = player.jobId, idx = player.idx;
-  try { upsert(await api(jobUrl({ id }))); } catch { /* reported below */ }
+  try { upsert(await api(jobUrl({ id }))); } catch (err) { unexpected(err); /* reported below */ }
   if (player.live && player.jobId === id && player.idx === idx) setSub(`Could not load part ${idx + 1}.`);
 });
 audio.addEventListener('timeupdate', () => {
@@ -129,7 +133,7 @@ $('#chapter-select').addEventListener('change', (e) => {
   if (e.target.value === '') return;
   const v = Number(e.target.value);
   e.target.value = '';
-  if (!player.live) { audio.currentTime = v / 1000; return void audio.play().catch(() => {}); }
+  if (!player.live) { audio.currentTime = v / 1000; return void playOr(audio, () => setSub('Could not play this audio.')); }
   const chunks = chunkData.get(player.jobId) || [];
   const c = chunks.find((c) => c.chapter_idx === v && c.status === 'done') || chunks.find((c) => c.chapter_idx === v);
   if (c) playChunk(c.chunk_idx);
